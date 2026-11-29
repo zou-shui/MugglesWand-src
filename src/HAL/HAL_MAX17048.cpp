@@ -3,7 +3,7 @@
 */
 #include "HAL.h"
 #include <Arduino.h>
-#include "config.h"
+#include "Config.h"
 
 #include <SparkFun_MAX1704x_Fuel_Gauge_Arduino_Library.h>
 
