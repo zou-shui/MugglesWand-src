@@ -18,9 +18,11 @@
 #include <Arduino.h>
 #include <AsyncTCP.h>
 #include <ESPmDNS.h>
+#include <Preferences.h>
 #include <WiFi.h>
 #include <ctype.h>
 #include <esp_heap_caps.h>
+#include <esp_netif.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
 #include <string.h>
@@ -52,7 +54,7 @@ static bool s_sta_configured = false;
 // WiFi STA 服务开关：运行时可 toggle，开机默认跟随配置
 static bool s_sta_enabled = false;
 
-// WiFi.begin() 是否已经调用：用于过滤模式切换产生的早期 disconnect 事件
+// STA 连接是否已经发起：用于过滤模式切换产生的早期 disconnect 事件
 static bool s_sta_begin_called = false;
 
 // 上次成功连接的信道缓存：开机从该信道开始扫描，跳过该信道之前的扫描。
@@ -95,6 +97,123 @@ static void net_unlock(void)
         xSemaphoreGive(s_net_mutex);
 }
 
+// ==================== STA 连接与 DHCP 租约复用 ====================
+// ESP-IDF 的 CONFIG_LWIP_DHCP_RESTORE_LAST_IP 会在 DHCP 绑定时把上次 IP 存进
+// NVS；下次 dhcp_start() 直接按 INIT-REBOOT 发 DHCPREQUEST，跳过
+// DISCOVER → OFFER（部分路由器如 ZTE 的 OFFER 有约 2s 延迟）。
+// 但 Arduino 的 WiFi.begin() 每次都会调用 esp_netif_dhcpc_stop()，进而
+// dhcp_ip_addr_erase() 把这份记录擦掉，导致恢复路径永远不生效。
+// 因此这里自行下发 STA 配置并连接，让关联完成后由 esp_netif 自动启动
+// DHCP 客户端，从而命中 lwIP 的恢复路径。
+static constexpr uint32_t kLeaseRestoreTimeoutMs = 500;
+static constexpr char kStaIfKey[] = "WIFI_STA_DEF";
+static constexpr char kLeaseNvsNamespace[] = "dhcp_state";
+
+static bool s_lease_restore_pending = false;
+static TimerHandle_t s_lease_restore_timer = nullptr;
+
+// 与 arduino-esp32 内部 _wifi_strncpy 相同的截断语义
+static void copy_wifi_field(uint8_t *destination, size_t capacity, const char *source)
+{
+    if (destination == nullptr || capacity == 0)
+        return;
+    if (source == nullptr)
+        source = "";
+
+    size_t length = strlen(source);
+    if (length < capacity)
+        ++length; // 连结尾 '\0' 一起复制
+    else
+        length = capacity;
+    memcpy(destination, source, length);
+}
+
+// lwIP 在 dhcp_bind 时把 IP 存入 NVS（namespace "dhcp_state"，key 为 netif ifkey）
+static bool has_saved_dhcp_lease(void)
+{
+    Preferences preferences;
+    if (!preferences.begin(kLeaseNvsNamespace, true))
+        return false;
+
+    const bool present = preferences.isKey(kStaIfKey);
+    preferences.end();
+    return present;
+}
+
+static void lease_restore_cancel(void)
+{
+    s_lease_restore_pending = false;
+    if (s_lease_restore_timer != nullptr)
+        xTimerStop(s_lease_restore_timer, 0);
+}
+
+// INIT-REBOOT 的 DHCPREQUEST 没被路由器确认（租约过期或不支持）时，
+// 停掉 DHCP 客户端清掉旧记录再重启，退回普通 DISCOVER 流程。
+static void lease_restore_timeout_cb(TimerHandle_t timer)
+{
+    (void)timer;
+    if (!s_lease_restore_pending)
+        return;
+    s_lease_restore_pending = false;
+
+    if (!s_sta_enabled || s_network_suspended || WiFi.status() != WL_IDLE_STATUS)
+        return;
+
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey(kStaIfKey);
+    if (netif == nullptr)
+        return;
+
+    DualSerial.println("[Net] DHCP lease reuse timed out, restarting DHCP discover");
+    esp_netif_dhcpc_stop(netif);  // 停止 DHCP 并擦除 NVS 中的旧 IP 记录
+    esp_netif_dhcpc_start(netif); // 不再命中恢复路径，重新发 DISCOVER
+}
+
+// 自行下发 STA 配置并连接，绕开 WiFi.begin() 对 DHCP 客户端的重置。
+static bool wifi_sta_connect(const char *ssid, const char *password, uint8_t channel)
+{
+    if (ssid == nullptr || ssid[0] == '\0')
+        return false;
+
+    if (!WiFi.enableSTA(true))
+    {
+        DualSerial.println("[Net] Failed to enable STA mode");
+        return false;
+    }
+
+    // 配置字段与 arduino-esp32 WiFiSTAClass::begin() 保持一致
+    wifi_config_t config = {};
+    config.sta.channel = channel;
+    config.sta.scan_method = WIFI_FAST_SCAN;
+    config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+    config.sta.threshold.rssi = -127;
+    config.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    config.sta.pmf_cfg.capable = true;
+    copy_wifi_field(config.sta.ssid, sizeof(config.sta.ssid), ssid);
+
+    if (password != nullptr && password[0] != '\0')
+    {
+        config.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        copy_wifi_field(config.sta.password, sizeof(config.sta.password), password);
+    }
+
+    if (esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK)
+    {
+        DualSerial.println("[Net] Failed to set STA config");
+        return false;
+    }
+
+    // 关联完成后 esp_netif 会自动启动 DHCP 客户端；若 NVS 中有上次租约，
+    // lwIP 会发 INIT-REBOOT 的 DHCPREQUEST，否则照常 DISCOVER。
+    s_lease_restore_pending = has_saved_dhcp_lease();
+    if (esp_wifi_connect() != ESP_OK)
+    {
+        s_lease_restore_pending = false;
+        DualSerial.println("[Net] Failed to start STA connection");
+        return false;
+    }
+    return true;
+}
+
 // ==================== STA 重连刹车 ====================
 // APSTA 只有一套射频，SoftAP 的信道跟随 STA。STA 连不上目标 AP 时，
 // arduino-esp32 的自动重连会在断开事件里立刻 WiFi.disconnect() + WiFi.begin()，
@@ -116,6 +235,7 @@ static void sta_retry_pause(void)
     // 用底层接口是为了在未连接时静默失败（Arduino 封装会打错误日志）。
     if (WiFi.status() != WL_CONNECTED)
     {
+        lease_restore_cancel();
         esp_wifi_disconnect();
     }
 }
@@ -133,7 +253,7 @@ static void sta_retry_resume(void)
         DualSerial.printf("[Net] Resuming STA connection to \"%s\"\n", s_sta_ssid);
         s_sta_config_uses_cached_channel = false;
         s_cached_failures = 0;
-        WiFi.begin(s_sta_ssid, s_sta_pass);
+        wifi_sta_connect(s_sta_ssid, s_sta_pass, 0);
     }
 }
 
@@ -545,8 +665,16 @@ void network_init(void)
     s_got_ip_since_begin = false;
     s_cached_failures = 0;
 
+    WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_CONNECTED);
     WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_GOT_IP);
     WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+
+    if (s_lease_restore_timer == nullptr)
+    {
+        s_lease_restore_timer = xTimerCreate(
+            "dhcp_restore", pdMS_TO_TICKS(kLeaseRestoreTimeoutMs), pdFALSE,
+            nullptr, lease_restore_timeout_cb);
+    }
 
     if (s_sta_configured)
     {
@@ -568,14 +696,14 @@ void network_init(void)
             s_sta_config_uses_cached_channel = true;
             DualSerial.printf("[Net] STA mode, connecting to \"%s\" (cached ch %u)\n",
                               s_sta_ssid, (unsigned)cached_channel);
-            WiFi.begin(s_sta_ssid, s_sta_pass, (int32_t)cached_channel);
+            wifi_sta_connect(s_sta_ssid, s_sta_pass, cached_channel);
         }
         else
         {
             s_has_cached_channel = false;
             s_sta_config_uses_cached_channel = false;
             DualSerial.printf("[Net] STA mode, connecting to \"%s\"\n", s_sta_ssid);
-            WiFi.begin(s_sta_ssid, s_sta_pass);
+            wifi_sta_connect(s_sta_ssid, s_sta_pass, 0);
         }
     }
     else
@@ -706,7 +834,7 @@ void network_handle_sta_disconnected(void)
                 s_sta_config_uses_cached_channel = false;
                 s_cached_failures = 0;
                 DualSerial.println("[Net] First connect attempt timed out, rescanning");
-                WiFi.begin(s_sta_ssid, s_sta_pass);
+                wifi_sta_connect(s_sta_ssid, s_sta_pass, 0);
             }
             net_unlock();
         }
@@ -739,6 +867,7 @@ void network_suspend(void)
     }
 
     s_network_suspended = true;
+    lease_restore_cancel();
 
     servers_stop();
 
@@ -834,6 +963,7 @@ void wifi_toggle(void)
     {
         s_sta_enabled = false;
         s_sta_retry_paused = true;
+        lease_restore_cancel();
         WiFi.setAutoReconnect(false);
         esp_wifi_disconnect(); // 只断 STA，AP 不受影响；未连接时静默失败
 
@@ -859,7 +989,7 @@ void wifi_toggle(void)
             update_rf_state(); // 已是 APSTA，不会重启 AP
             s_sta_config_uses_cached_channel = false;
             s_cached_failures = 0;
-            WiFi.begin(s_sta_ssid, s_sta_pass);
+            wifi_sta_connect(s_sta_ssid, s_sta_pass, 0);
             DualSerial.printf("[Net] WiFi STA enabled (single attempt while AP is on): \"%s\"\n",
                               s_sta_ssid);
         }
@@ -1081,11 +1211,20 @@ static void on_wifi_event(arduino_event_id_t event)
 
     switch (event)
     {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+        // 关联完成、DHCP 客户端即将启动：给 INIT-REBOOT 留一个短窗口，
+        // 超时未拿到 IP 就由定时器切回普通 DISCOVER。
+        if (s_lease_restore_pending && s_lease_restore_timer != nullptr)
+            xTimerStart(s_lease_restore_timer, 0);
+        break;
+
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+        lease_restore_cancel();
         EventBus::publish(EVENT_NET_STA_GOT_IP, (int32_t)WiFi.channel());
         break;
 
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+        lease_restore_cancel();
         if (s_sta_begin_called)
             EventBus::publish(EVENT_NET_STA_DISCONNECTED);
         break;
