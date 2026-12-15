@@ -270,7 +270,7 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
           <button onclick="sendCmd('shutdown')" class="danger">关机</button>
         </div>
         <div class="btn-row">
-          <button onclick="sendCmd('ota');setTimeout(function(){window.open('http://192.168.4.1/update','_blank')},500)" class="accent">OTA</button>
+          <button onclick="sendCmd('ota');setTimeout(function(){window.open('/update','_blank')},500)" class="accent">OTA</button>
           <button onclick="sendCmd('ble')" class="blue">BLE</button>
           <button onclick="sendCmd('ap')" class="green">AP</button>
           <button onclick="sendCmd('wifi')" class="green">WiFi</button>
@@ -1654,16 +1654,6 @@ static void ap_web_untrack_client(uint32_t id)
   xSemaphoreGive(s_ap_client_lock);
 }
 
-static void ap_web_clear_tracked(void)
-{
-  if (s_ap_client_lock == nullptr)
-    return;
-
-  xSemaphoreTake(s_ap_client_lock, portMAX_DELAY);
-  memset(s_ap_client_ids, 0, sizeof(s_ap_client_ids));
-  xSemaphoreGive(s_ap_client_lock);
-}
-
 // 应用层心跳：0x01 开头的文本帧不进入终端日志，只用于判断链路质量
 static const uint8_t WS_CTRL_PREFIX = 0x01;
 static const char WS_CTRL_PING[] = "PING";
@@ -1776,16 +1766,9 @@ void ap_web_start(void)
   DualSerial.println("[Web] HTTP + WebSocket server started on port 80");
 }
 
-void ap_web_stop(void)
+AsyncWebServer *ap_web_server(void)
 {
-  if (!webRunning)
-    return;
-
-  ap_web_clear_tracked();
-  webSocket.closeAll();
-  webServer.end();
-  webRunning = false;
-  DualSerial.println("[Web] Server stopped");
+  return &webServer;
 }
 
 void ap_web_print(const char *buffer, size_t length)

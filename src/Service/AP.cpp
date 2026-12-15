@@ -71,8 +71,8 @@ static uint8_t s_cached_failures = 0;
 // 表现为热点能搜到但无法关联。关闭 AP 后恢复重连。
 static bool s_sta_retry_paused = false;
 
-// OTA 接管网络后置 true；此时忽略 ap/espnow 切换
-static bool s_network_suspended = false;
+// OTA 模式：保留现有 AP/STA 连接，但锁定 AP/STA/ESP-NOW 切换并暂停低内存自愈
+static bool s_ota_active = false;
 
 // 已下发到 WiFi 驱动的 mode：用于 update_rf_state() 幂等保护，避免重复 WiFi.mode()
 static wifi_mode_t s_current_wifi_mode = WIFI_MODE_NULL;
@@ -156,7 +156,7 @@ static void lease_restore_timeout_cb(TimerHandle_t timer)
         return;
     s_lease_restore_pending = false;
 
-    if (!s_sta_enabled || s_network_suspended || WiFi.status() != WL_IDLE_STATUS)
+    if (!s_sta_enabled || WiFi.status() != WL_IDLE_STATUS)
         return;
 
     esp_netif_t *netif = esp_netif_get_handle_from_ifkey(kStaIfKey);
@@ -263,7 +263,6 @@ static void start_espnow(void);
 static void stop_espnow(bool blocked_by_channel);
 static void network_refresh_espnow_gate(void);
 static void servers_start(void);
-static void servers_stop(void);
 static void build_mdns_hostname(void);
 static void start_mdns(void);
 static void on_wifi_event(arduino_event_id_t event);
@@ -367,7 +366,7 @@ static void update_rf_state(void)
 //     其它情况等 GOT_IP 后由 network_refresh_espnow_gate 补启。
 bool network_espnow_allowed(void)
 {
-    if (s_network_suspended)
+    if (s_ota_active)
         return false;
 
     if (s_ap_enabled)
@@ -520,9 +519,9 @@ static void ap_heap_guard_task(void *param)
     while (1)
     {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!s_ap_enabled)
+        if (!s_ap_enabled || s_ota_active)
         {
-            // 新一次 AP 会话从最小间隔重新开始
+            // 新一次 AP 会话从最小间隔重新开始；OTA 期间不重启射频
             low_since = 0;
             healthy_since = 0;
             retry_interval_ms = 0;
@@ -627,30 +626,6 @@ static void servers_start(void)
     s_servers_started = true;
 }
 
-static void servers_stop(void)
-{
-    if (!s_servers_started)
-        return;
-
-    for (int i = 0; i < MAX_CLIENTS; i++)
-    {
-        if (clients[i] != nullptr && clients[i]->connected())
-        {
-            clients[i]->close();
-        }
-        clients[i] = nullptr;
-    }
-
-    if (tcpServer != nullptr)
-    {
-        tcpServer->end();
-    }
-
-    ap_web_stop();
-    s_servers_started = false;
-    DualSerial.println("[Net] TCP + Web servers stopped");
-}
-
 // ==================== 2. 启动与状态 ====================
 void network_init(void)
 {
@@ -659,7 +634,7 @@ void network_init(void)
 
     net_lock();
 
-    s_network_suspended = false;
+    s_ota_active = false;
     s_sta_configured = device_config_has_wifi();
     s_sta_enabled = s_sta_configured;
     s_got_ip_since_begin = false;
@@ -741,7 +716,7 @@ bool network_is_sta_enabled(void)
 
 bool network_is_sta_connected(void)
 {
-    if (!s_sta_enabled || s_network_suspended)
+    if (!s_sta_enabled)
         return false;
 
     const wifi_mode_t mode = WiFi.getMode();
@@ -755,12 +730,12 @@ const char *network_get_mdns_hostname(void)
 
 void network_handle_sta_got_ip(int32_t channel)
 {
-    if (s_network_suspended || !s_sta_enabled)
+    if (!s_sta_enabled)
         return;
 
     net_lock();
 
-    if (s_network_suspended || !s_sta_enabled)
+    if (!s_sta_enabled)
     {
         net_unlock();
         return;
@@ -800,9 +775,6 @@ void network_handle_sta_got_ip(int32_t channel)
 
 void network_handle_sta_disconnected(void)
 {
-    if (s_network_suspended)
-        return;
-
     // 手动关闭 STA 导致的事件：不再重连，也不必打印“retrying”
     if (!s_sta_enabled)
         return;
@@ -853,47 +825,45 @@ void network_handle_sta_disconnected(void)
     // 不在这里恢复 ESP-NOW：信道可能仍是旧值，等下一次 GOT_IP 再判断
 }
 
-void network_suspend(void)
+// 开启 AP 服务（需持锁调用）：先暂停 STA 重连，避免 APSTA 下扫描把 SoftAP 信道拖走。
+static bool ap_enable_locked(void)
 {
-    if (s_network_suspended)
-        return;
+    sta_retry_pause();
+    s_ap_enabled = true;
+    update_rf_state();
+    return s_ap_started;
+}
 
+NetworkOtaInfo network_enter_ota(void)
+{
     net_lock();
 
-    if (s_network_suspended)
+    if (!s_ota_active)
     {
-        net_unlock();
-        return;
+        s_ota_active = true;
+        // OTA 写 flash 期间不再需要 ESP-NOW，停止并保持停止
+        stop_espnow(false);
     }
 
-    s_network_suspended = true;
-    lease_restore_cancel();
-
-    servers_stop();
-
-    if (s_mdns_started)
+    const bool sta_connected = s_sta_enabled && WiFi.status() == WL_CONNECTED;
+    const bool ap_running = s_ap_enabled && s_ap_started;
+    if (!sta_connected && !ap_running)
     {
-        MDNS.end();
-        s_mdns_started = false;
+        DualSerial.println("[Net] OTA: no usable interface, enabling AP fallback");
+        ap_enable_locked();
+        network_refresh_espnow_gate();
     }
 
-    if (s_espnow_ready || s_espnow_enabled)
-    {
-        s_espnow_ready = false;
-        s_espnow_enabled = false;
-        esp_now_deinit();
-    }
-
-    s_ap_enabled = false;
-    s_ap_started = false;
-    s_current_wifi_mode = WIFI_MODE_NULL;
-    WiFi.disconnect(true);
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_OFF);
-
-    DualSerial.println("[Net] Network suspended for OTA");
+    NetworkOtaInfo info = {};
+    info.ap_started = s_ap_enabled && s_ap_started;
+    if (info.ap_started)
+        info.ap_ip = WiFi.softAPIP();
+    info.sta_connected = s_sta_enabled && WiFi.status() == WL_CONNECTED;
+    if (info.sta_connected)
+        info.sta_ip = WiFi.localIP();
 
     net_unlock();
+    return info;
 }
 
 // ==================== 3. AP / WiFi STA 控制 ====================
@@ -901,9 +871,9 @@ void ap_toggle(void)
 {
     net_lock();
 
-    if (s_network_suspended)
+    if (s_ota_active)
     {
-        DualSerial.println("[Net] AP toggle ignored (network suspended)");
+        DualSerial.println("[Net] AP toggle ignored (OTA active)");
         net_unlock();
         return;
     }
@@ -917,11 +887,7 @@ void ap_toggle(void)
     }
     else
     {
-        // 先停 STA 重连，避免 APSTA 启动后 STA 扫描把 AP 信道拖走
-        sta_retry_pause();
-        s_ap_enabled = true;
-        update_rf_state();
-        if (s_ap_started)
+        if (ap_enable_locked())
             DualSerial.printf("[Net] AP started: %s (ch %u)\n",
                               WiFi.softAPIP().toString().c_str(),
                               (unsigned)WiFi.channel());
@@ -945,9 +911,9 @@ void wifi_toggle(void)
 {
     net_lock();
 
-    if (s_network_suspended)
+    if (s_ota_active)
     {
-        DualSerial.println("[Net] WiFi toggle ignored (network suspended)");
+        DualSerial.println("[Net] WiFi toggle ignored (OTA active)");
         net_unlock();
         return;
     }
@@ -1028,7 +994,7 @@ static void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {}
 
 static void start_espnow(void)
 {
-    if (s_network_suspended || s_espnow_enabled)
+    if (s_ota_active || s_espnow_enabled)
         return;
 
     if (!network_espnow_allowed())
@@ -1104,9 +1070,9 @@ void espnow_toggle(void)
 {
     net_lock();
 
-    if (s_network_suspended)
+    if (s_ota_active)
     {
-        DualSerial.println("[Net] ESP-NOW toggle ignored (network suspended)");
+        DualSerial.println("[Net] ESP-NOW toggle ignored (OTA active)");
         net_unlock();
         return;
     }

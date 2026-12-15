@@ -2,9 +2,13 @@
 
 #include <Arduino.h>
 
+class AsyncWebServer;
+
 // AP Web 服务控制接口
 void ap_web_start(void);
-void ap_web_stop(void);
+
+// 获取现有 HTTP/WebSocket 服务器实例（供 OTA 模块挂载路由）
+AsyncWebServer *ap_web_server(void);
 
 // 向所有 WebSocket 客户端广播日志数据
 void ap_web_print(const char *buffer, size_t length);

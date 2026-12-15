@@ -1,5 +1,7 @@
 /*
     OTA服务，用于通过WiFi进行固件更新
+    HTTP 服务复用 AP_Web 的 AsyncWebServer，OTA 期间保持现有 AP/STA 状态，
+    因此 Wi-Fi 局域网与魔杖热点都可访问 /update。
 */
 #include <Arduino.h>
 #include "OTA.h"
@@ -7,28 +9,21 @@
 #include "HAL/WS2812_Animation/AnimProgress.hpp"
 #include "HAL/WS2812_Animation/AnimBreathe.hpp"
 #include "Service/AP.h"
+#include "Service/AP_Web.h"
 #include "Service/DeviceConfig.h"
-#include <WiFi.h>
-#include <WebServer.h>
+#include "Service/DualPrint.h"
+#include <ESPAsyncWebServer.h>
 #include <ElegantOTA.h>
 
-/************ Web服务器 ************/
-WebServer server(80);
-
 /************ OTA状态 ************/
-unsigned long ota_progress_millis = 0;
-uint8_t ota_progress_pct = 0;     // OTA 进度百分比（0~100），供 AnimProgress 读取
-static size_t ota_total_size = 0; // 本次上传的总字节数（固件 + multipart 头部开销）
-
-/************ OTA IP地址 ************/
-static IPAddress ota_ip;
+static unsigned long ota_progress_millis = 0;
+static uint8_t ota_progress_pct = 0; // OTA 进度百分比（0~100），供 AnimProgress 读取
 
 /************ OTA回调 ************/
 static void onOTAStart()
 {
     DualSerial.println("[OTA] update started!");
     ota_progress_pct = 0;
-    ota_total_size = 0;
 
     // 启动进度条动画
     HAL::ws2812_set_overlay(new AnimProgress(ota_progress_pct));
@@ -36,28 +31,20 @@ static void onOTAStart()
 
 static void onOTAProgress(size_t current, size_t final)
 {
-    // 注意：ESP32 核心 WebServer 的 upload.totalSize（即这里的 final）是
-    // “已处理字节数”的累计值，不是固件总大小，不能用来算百分比。
-    // 总量只能取本次 POST 请求的 Content-Length（含约 200 字节 multipart 开销）。
-    (void) final;
-    if (ota_total_size == 0)
-    {
-        int content_length = server.clientContentLength();
-        if (content_length > 0)
-            ota_total_size = (size_t)content_length;
-    }
-
+    // 异步版 ElegantOTA 传入的 final 是本次 POST 的 Content-Length
+    // （含约 200 字节 multipart 头部开销），可直接作为总量计算百分比。
     if (millis() - ota_progress_millis > 500)
     {
         ota_progress_millis = millis();
-        if (ota_total_size > 0)
+        if (final > 0)
         {
-            ota_progress_pct = (uint8_t)(((uint64_t)current * 100) / ota_total_size);
-            if (ota_progress_pct > 99) // 100% 留给 onOTAEnd 置位
-                ota_progress_pct = 99;
+            uint8_t pct = (uint8_t)(((uint64_t)current * 100) / final);
+            if (pct > 99) // 100% 留给 onOTAEnd 置位
+                pct = 99;
+            ota_progress_pct = pct;
         }
         DualSerial.printf("[OTA] Progress: %u / %u bytes (%u%%)\n",
-                          (unsigned)current, (unsigned)ota_total_size, ota_progress_pct);
+                          (unsigned)current, (unsigned) final, ota_progress_pct);
     }
 }
 
@@ -77,74 +64,74 @@ static void onOTAEnd(bool success)
 /************ OTA循环 ************/
 static void OTA_loop(void *param)
 {
+    (void)param;
     while (1)
     {
-        server.handleClient();
-        ElegantOTA.loop();
-        vTaskDelay(10);
+        ElegantOTA.loop(); // 上传完成后按 ElegantOTA 的定时自动重启
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
-IPAddress OTA_get_ip()
+/************ 入口信息 ************/
+static void OTA_print_endpoints(const NetworkOtaInfo &net)
 {
-    return ota_ip;
+    if (net.ap_started)
+    {
+        char ap_ssid[33];
+        char ap_password[64];
+        device_config_get_ap(ap_ssid, sizeof(ap_ssid), ap_password, sizeof(ap_password));
+
+        DualSerial.print("[OTA] AP SSID: ");
+        DualSerial.println(ap_ssid);
+        DualSerial.print("[OTA] AP Password: ");
+        DualSerial.println(ap_password);
+        DualSerial.printf("[OTA] AP URL: http://%s/update\n",
+                          net.ap_ip.toString().c_str());
+    }
+
+    if (net.sta_connected)
+    {
+        DualSerial.printf("[OTA] WiFi URL: http://%s/update\n",
+                          net.sta_ip.toString().c_str());
+        const char *hostname = network_get_mdns_hostname();
+        if (hostname[0] != '\0')
+            DualSerial.printf("[OTA] mDNS URL: http://%s.local/update\n", hostname);
+    }
+    else if (network_is_sta_enabled())
+    {
+        DualSerial.println("[OTA] WiFi STA enabled but not connected");
+    }
+
+    if (!net.ap_started && !net.sta_connected)
+        DualSerial.println("[OTA] No reachable network interface");
 }
 
 /************ OTA启动 ************/
 void OTA_begin()
 {
-    char ap_ssid[33];
-    char ap_password[64];
-    device_config_get_ap(ap_ssid, sizeof(ap_ssid), ap_password, sizeof(ap_password));
-
     static bool ota_running = false;
+
+    const NetworkOtaInfo net = network_enter_ota();
+
     if (ota_running)
     {
         DualSerial.println("[OTA] Already running");
-        DualSerial.print("[OTA] SSID: ");
-        DualSerial.println(ap_ssid);
-        DualSerial.print("[OTA] Password: ");
-        DualSerial.println(ap_password);
-        DualSerial.println("[OTA] Open browser: http://192.168.4.1/update");
+        OTA_print_endpoints(net);
         return;
     }
     ota_running = true;
 
-    // OTA 启动时完全接管 WiFi：停止 Web/TCP/mDNS/AP/STA/ESP-NOW，
-    // 避免与下面 WebServer(80) 的端口冲突
-    network_suspend();
+    // 复用 AP_Web 的 80 端口服务，OTA 路由直接挂到现有 AsyncWebServer 上
+    ap_web_start();
 
-    DualSerial.println("[OTA] Starting AP mode...");
-
-    // 设置AP模式
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(ap_ssid, ap_password);
-
-    ota_ip = WiFi.softAPIP();
-
-    DualSerial.println("[OTA] AP Started");
-    DualSerial.print("[OTA] SSID: ");
-    DualSerial.println(ap_ssid);
-    DualSerial.print("[OTA] Password: ");
-    DualSerial.println(ap_password);
-    DualSerial.print("[OTA] IP: ");
-    DualSerial.println(ota_ip);
-
-    // 根目录测试
-    server.on("/", []()
-              { server.send(200, "text/plain", "ESP32 OTA Ready\nVisit /update"); });
-
-    // 启动ElegantOTA
-    ElegantOTA.begin(&server);
-
+    AsyncWebServer *server = ap_web_server();
+    ElegantOTA.begin(server);
     ElegantOTA.onStart(onOTAStart);
     ElegantOTA.onProgress(onOTAProgress);
     ElegantOTA.onEnd(onOTAEnd);
 
-    server.begin();
-
-    DualSerial.println("[OTA] HTTP Server Started");
-    DualSerial.println("[OTA] Open browser: http://192.168.4.1/update");
+    DualSerial.println("[OTA] Ready");
+    OTA_print_endpoints(net);
 
     HAL::ws2812_set_overlay(new AnimBreathe()); // OTA启动时显示呼吸动画，表示等待上传固件
 

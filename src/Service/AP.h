@@ -31,8 +31,18 @@ bool network_espnow_allowed(void);
 void network_handle_sta_got_ip(int32_t channel);
 void network_handle_sta_disconnected(void);
 
-// OTA 接管网络前调用：停止 Web/TCP/mDNS/AP/STA/ESP-NOW
-void network_suspend(void);
+// ==================== OTA 网络接口 ====================
+struct NetworkOtaInfo
+{
+    bool ap_started;
+    IPAddress ap_ip;
+    bool sta_connected;
+    IPAddress sta_ip;
+};
+
+// 进入 OTA 模式：保留现有 AP/STA 连接，停止 ESP-NOW 并锁定网络切换；
+// 若当前没有任何可用入口（AP 未运行且 STA 未连接），则开启 AP 兜底。
+NetworkOtaInfo network_enter_ota(void);
 
 // mDNS 主机名（STA 模式由 BLE 名称 + MAC 后缀生成；未启动时为空串）
 const char *network_get_mdns_hostname(void);
