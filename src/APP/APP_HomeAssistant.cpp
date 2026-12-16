@@ -84,6 +84,7 @@ namespace
     char s_event_topic[kTopicSize];
     char s_gesture_topic[kTopicSize];
     char s_battery_topic[kTopicSize];
+    char s_rssi_topic[kTopicSize];
     char s_device_name[30];
 
     bool is_valid_event_name(const char *value)
@@ -190,58 +191,102 @@ namespace
         device["configuration_url"] = url;
     }
 
-    void publish_battery_discovery(void)
+    // sensor / event 等实体共用的发现字段：唯一 ID、状态主题、可用性与设备信息
+    void add_entity_fields(JsonDocument &document, const char *unique_id,
+                           const char *state_topic)
+    {
+        document["unique_id"] = unique_id;
+        document["state_topic"] = state_topic;
+        document["availability_topic"] = s_availability_topic;
+        document["payload_available"] = "online";
+        document["payload_not_available"] = "offline";
+        add_device_block(document);
+    }
+
+    void publish_entity_config(const char *component, const char *object_id,
+                               JsonDocument &document)
     {
         char topic[kTopicSize];
+        snprintf(topic, sizeof(topic), "homeassistant/%s/%s/%s/config",
+                 component, s_node_id, object_id);
+        publish_json(topic, document);
+    }
+
+    void publish_battery_discovery(void)
+    {
         char unique_id[kNodeIdSize + 16];
 
+        // 电量 / 电压与充电状态统一归入诊断类别，设备页主区域只保留手势事件
         {
             JsonDocument document;
             document["name"] = "Battery";
             snprintf(unique_id, sizeof(unique_id), "%s_battery", s_node_id);
-            document["unique_id"] = unique_id;
-            document["state_topic"] = s_battery_topic;
+            add_entity_fields(document, unique_id, s_battery_topic);
             document["value_template"] = "{{ value_json.soc | round(1) }}";
             document["unit_of_measurement"] = "%";
             document["device_class"] = "battery";
             document["state_class"] = "measurement";
             document["entity_category"] = "diagnostic";
-            document["availability_topic"] = s_availability_topic;
-            document["payload_available"] = "online";
-            document["payload_not_available"] = "offline";
-            add_device_block(document);
+            publish_entity_config("sensor", "battery", document);
+        }
 
-            snprintf(topic, sizeof(topic),
-                     "homeassistant/sensor/%s/battery/config", s_node_id);
-            publish_json(topic, document);
+        // 电压直接复用 battery JSON 载荷，仅作诊断展示。
+        // 用 format 固定两位小数：round 会去掉末尾 0（4.20 会变成 4.2）
+        {
+            JsonDocument document;
+            document["name"] = "Battery Voltage";
+            snprintf(unique_id, sizeof(unique_id), "%s_battery_voltage",
+                     s_node_id);
+            add_entity_fields(document, unique_id, s_battery_topic);
+            document["value_template"] =
+                "{{ '%.2f' | format(value_json.voltage | float(0)) }}";
+            document["suggested_display_precision"] = 2;
+            document["unit_of_measurement"] = "V";
+            document["device_class"] = "voltage";
+            // voltage 默认图标是交流正弦波，电池电压是直流，覆盖为直流符号
+            document["icon"] = "mdi:current-dc";
+            document["state_class"] = "measurement";
+            document["entity_category"] = "diagnostic";
+            publish_entity_config("sensor", "battery_voltage", document);
         }
 
         {
             JsonDocument document;
-            document["name"] = "Charging";
+            // 状态文案由 device_class 提供（Charging / Not charging），
+            // 实体名用状态短语，避免出现 "Charging 未在充电" 这种误读
+            document["name"] = "Charging Status";
             snprintf(unique_id, sizeof(unique_id), "%s_charging", s_node_id);
-            document["unique_id"] = unique_id;
-            document["state_topic"] = s_battery_topic;
+            add_entity_fields(document, unique_id, s_battery_topic);
             document["value_template"] =
                 "{{ 'ON' if value_json.charging else 'OFF' }}";
+            // 不设 icon：battery_charging 会按状态自动切换充电/电池图标
             document["device_class"] = "battery_charging";
             document["entity_category"] = "diagnostic";
-            document["availability_topic"] = s_availability_topic;
-            document["payload_available"] = "online";
-            document["payload_not_available"] = "offline";
-            add_device_block(document);
-
-            snprintf(topic, sizeof(topic),
-                     "homeassistant/binary_sensor/%s/charging/config", s_node_id);
-            publish_json(topic, document);
+            publish_entity_config("binary_sensor", "charging", document);
         }
+    }
+
+    void publish_diagnostics_discovery(void)
+    {
+        char unique_id[kNodeIdSize + 16];
+
+        JsonDocument document;
+        document["name"] = "WiFi RSSI";
+        snprintf(unique_id, sizeof(unique_id), "%s_rssi", s_node_id);
+        add_entity_fields(document, unique_id, s_rssi_topic);
+        document["unit_of_measurement"] = "dBm";
+        document["device_class"] = "signal_strength";
+        document["state_class"] = "measurement";
+        document["icon"] = "mdi:wifi";
+        document["entity_category"] = "diagnostic";
+        publish_entity_config("sensor", "rssi", document);
     }
 
     // 重新发布全部 retained 发现配置：
     //   - 一个 Event 实体，event_types 为当前 HA 绑定的事件名
     //   - 每个手势一个稳定的 device trigger，绑定 HA 时写入自定义名，
     //     未绑定时发空 retained 清除旧配置
-    //   - 电池 / 充电状态传感器
+    //   - 电池电量 / 电池电压 / 充电状态 / WiFi RSSI（诊断）
     void publish_discovery(void)
     {
         JsonDocument event_document;
@@ -249,16 +294,11 @@ namespace
 
         char unique_id[kNodeIdSize + 16];
         snprintf(unique_id, sizeof(unique_id), "%s_gesture", s_node_id);
-        event_document["unique_id"] = unique_id;
-        event_document["state_topic"] = s_event_topic;
+        add_entity_fields(event_document, unique_id, s_event_topic);
         // 注意：state_topic 的载荷已经是 {"event_type":"..."} 形式的完整 JSON，
         // 不能再设置 value_template。HA 的 event 实体要求 value_template
         // 渲染出完整 JSON 对象；若渲染成裸事件名会导致消息被丢弃。
         event_document["icon"] = "mdi:magic-staff";
-        event_document["availability_topic"] = s_availability_topic;
-        event_document["payload_available"] = "online";
-        event_document["payload_not_available"] = "offline";
-        add_device_block(event_document);
 
         JsonArray event_types = event_document["event_types"].to<JsonArray>();
 
@@ -323,22 +363,22 @@ namespace
             publish_json(trigger_topic, trigger_document);
         }
 
-        char event_topic[kTopicSize];
-        snprintf(event_topic, sizeof(event_topic),
-                 "homeassistant/event/%s/gesture/config", s_node_id);
-
         if (ha_binding_count > 0)
         {
-            publish_json(event_topic, event_document);
+            publish_entity_config("event", "gesture", event_document);
         }
         else
         {
             // 没有任何 HA 手势绑定：移除 Event 实体，
-            // 设备仍然通过电池/充电实体出现在 HA 中
+            // 设备仍然通过电池与诊断实体出现在 HA 中
+            char event_topic[kTopicSize];
+            snprintf(event_topic, sizeof(event_topic),
+                     "homeassistant/event/%s/gesture/config", s_node_id);
             s_mqtt.publish(event_topic, "", true);
         }
 
         publish_battery_discovery();
+        publish_diagnostics_discovery();
 
         s_ha_signature = ha_binding_signature();
         s_ha_signature_valid = true;
@@ -387,6 +427,18 @@ namespace
             return;
 
         s_mqtt.publish(s_battery_topic, payload, true);
+    }
+
+    void publish_rssi(void)
+    {
+        char payload[16];
+        const int length =
+            snprintf(payload, sizeof(payload), "%d", (int)WiFi.RSSI());
+
+        if (length <= 0 || length >= (int)sizeof(payload))
+            return;
+
+        s_mqtt.publish(s_rssi_topic, payload, true);
     }
 
     void mqtt_connect(void)
@@ -561,13 +613,21 @@ namespace
                 publish_event(event.name);
             }
 
-            if (s_battery_dirty || s_last_battery_ms == 0 ||
-                millis() - s_last_battery_ms >= kBatteryIntervalMs)
+            // 电量/电压与充电状态共用一次发布；RSSI 跟随同一周期，
+            // 连接后立即发一次（此时 s_last_battery_ms == 0）
+            const bool periodic_due =
+                s_last_battery_ms == 0 ||
+                millis() - s_last_battery_ms >= kBatteryIntervalMs;
+
+            if (s_battery_dirty || periodic_due)
             {
                 s_battery_dirty = false;
                 s_last_battery_ms = millis();
                 publish_battery();
             }
+
+            if (periodic_due)
+                publish_rssi();
 
             vTaskDelay(pdMS_TO_TICKS(kLoopDelayMs));
         }
@@ -624,6 +684,7 @@ void APP_HomeAssistant_init(void)
     snprintf(s_event_topic, sizeof(s_event_topic), "%s/event", s_base_topic);
     snprintf(s_gesture_topic, sizeof(s_gesture_topic), "%s/gesture", s_base_topic);
     snprintf(s_battery_topic, sizeof(s_battery_topic), "%s/battery", s_base_topic);
+    snprintf(s_rssi_topic, sizeof(s_rssi_topic), "%s/rssi", s_base_topic);
 
     s_outbox = xQueueCreate(kOutboxDepth, sizeof(HaEvent));
     s_ctrl_queue = xQueueCreate(8, sizeof(SystemEvent));
