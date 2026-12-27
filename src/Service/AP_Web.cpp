@@ -2,7 +2,10 @@
     AP Web Dashboard — 为AP模式提供网页控制面板
     功能：交互式终端、控制按钮、IMU数据绘制
 */
+#include "Service/RuntimeLog.h"
 #include "AP_Web.h"
+#include "Management.h"
+#include "DeviceIdentity.h"
 #include "Config.h"
 #include "Service/Console.h"
 #include "Service/DualPrint.h"
@@ -10,6 +13,15 @@
 #include "Service/BLE.h"
 #include "Service/AP.h"
 #include "HAL/HAL.h"
+#include "Service/ImuStream.h"
+#include "Service/DeviceControl.h"
+#include "APP/GestureBinding.h"
+#include "APP/EffectCatalog.h"
+#include "APP/APP_POV.h"
+#include <AsyncJson.h>
+#include <memory>
+#include <new>
+#include <algorithm>
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <string.h>
@@ -22,7 +34,7 @@ static const char WEB_PAGE[] = R"raw(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1.0">
-<title>Muggles' Wand</title>
+<title>Muggles' Wand · 4.4</title>
 <style>
 :root{--bg:#1a1a2e;--panel:#16213e;--accent:#0f3460;--text:#e0e0e0;--green:#4caf84;--red:#e0556a;--warn:#e47352;--blue:#5b9bd5;--orange:#e8913a;--purple:#b06fd1;--violet:#8a5cd6;--teal:#2f9e95;--rose:#d97884;--btn-bg:#1e3a5f;--btn-hover:#2a4a7f;--border:#2a3a5e;--mono:'Cascadia Code','Fira Code',Consolas,Menlo,Monaco,'DejaVu Sans Mono','Liberation Mono','Roboto Mono','Droid Sans Mono','Courier New','Microsoft YaHei','PingFang SC','Noto Sans CJK SC','Noto Sans SC',monospace}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -134,6 +146,11 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
 /* 控制面板二级页面：手势绑定 / 参数配置 */
 .ctrl-view{display:none}
 .ctrl-view.active{display:block}
+#net-panel{margin:10px 12px;padding:12px;border-radius:8px;background:var(--bg)}
+#net-mode{font-weight:600;color:var(--teal)}
+#net-detail{margin:4px 0 10px;overflow-wrap:anywhere}
+#net-panel button{padding:9px 12px;background:var(--accent);border:1px solid var(--blue);border-radius:6px;color:var(--text);cursor:pointer}
+#net-panel button:disabled{opacity:.5;cursor:default}
 .subpage-bar{display:flex;align-items:center;gap:8px;padding:12px 12px 0}
 .subpage-bar .subpage-title{flex:1;min-width:72px;font-size:13px;font-weight:600}
 .subpage-bar button{background:var(--btn-bg);color:var(--text);border:1px solid var(--border);padding:9px 16px;border-radius:8px;cursor:pointer;font-family:inherit;font-size:13px;line-height:1.3;min-height:40px}
@@ -184,6 +201,10 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
   .subpage-actions{gap:8px}
   .subpage-actions button{flex:1 1 auto;padding:10px 10px}
 }
+#map-list details{background:#182438;border:1px solid #354961;padding:10px;border-radius:8px;margin:5px 0}
+#map-list summary{cursor:pointer;color:#dbeafe}
+#map-list label:not([hidden]){display:flex;justify-content:space-between;align-items:center;font-size:13px;margin-top:7px;gap:10px}
+#map-list input:not([type=checkbox]),#map-list select{max-width:62%;min-width:0;padding:6px;background:#0b1322;color:#e5efff;border:1px solid #384761}
 </style>
 </head>
 <body>
@@ -261,9 +282,15 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
     </div>
     <div class="panel-body">
       <div id="ctrl-main" class="ctrl-view active">
+        <div id="net-panel" aria-live="polite">
+          <div id="net-mode">正在读取网络模式…</div>
+          <div id="net-detail">双击底部按钮可切换 AP 和 STA</div>
+          <button id="net-switch" disabled onclick="switchNetwork()">切换模式</button>
+        </div>
         <div class="btn-row">
           <button onclick="sendCmd('help')">帮助</button>
-          <button onclick="sendCmd('debug')">调试</button>
+          <button onclick="sendCmd('debug on')">开启调试</button>
+          <button onclick="sendCmd('debug off')">关闭调试</button>
           <button onclick="sendCmd('info')">信息</button>
           <button onclick="sendCmd('reboot')" class="warning">重启</button>
           <button onclick="sendCmd('sleep')" class="warning">休眠</button>
@@ -272,14 +299,12 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
         <div class="btn-row">
           <button onclick="sendCmd('ota');setTimeout(function(){window.open('http://192.168.4.1/update','_blank')},500)" class="accent">OTA</button>
           <button onclick="sendCmd('ble')" class="blue">BLE</button>
-          <button onclick="sendCmd('ap')" class="green">AP</button>
-          <button onclick="sendCmd('wifi')" class="green">WiFi</button>
           <button onclick="sendCmd('espnow')" class="green">ESP-NOW</button>
         </div>
         <div class="btn-row">
           <button onclick="sendCmd('inference')">IMU推理</button>
           <button onclick="sendCmd('imu')">IMU数据</button>
-          <button onclick="sendCmd('stop')">IMU停止</button>
+          <button onclick="sendCmd('stop')">暂停 IMU</button>
         </div>
         <div class="btn-row">
           <div class="ctrl-group">
@@ -289,7 +314,7 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
           <div class="ctrl-group">
             <input type="number" id="pov-id" placeholder="图案 ID" min="0">
             <label class="switch" title="reverse"><input type="checkbox" id="pov-rev"><span class="rocker"><span class="rocker-dir">反向</span></span></label>
-            <button onclick="sendPov()" class="rose">POV</button>
+            <button onclick="sendPov()" class="rose">设置 POV 参数</button>
           </div>
         </div>
         <div class="btn-row">
@@ -303,11 +328,11 @@ main{flex:1;display:flex;flex-direction:column;padding:12px;gap:12px;max-width:1
           <span class="subpage-title">手势绑定</span>
           <button type="button" onclick="requestMapList()">刷新</button>
         </div>
-        <div class="subpage-note">为每个手势配置对应的功能，保存后立即生效；也可用底部「全部保存」一次性提交所有修改。</div>
+        <div class="subpage-note">展开手势可分别选择功能和灯光。保存只更新绑定，立即生效，关机保留。</div>
         <div class="subpage-status" id="map-status"></div>
         <div class="cfg-list" id="map-list"></div>
         <div class="subpage-actions">
-          <button type="button" onclick="saveAllMap()" class="green">全部保存</button>
+          <button type="button" onclick="saveAllMap()" class="green">保存绑定到魔杖</button>
           <button type="button" onclick="mapReset()" class="warning">恢复默认值</button>
         </div>
       </div>
@@ -349,13 +374,13 @@ var lastSeen=0;
 var lastPing=0;
 var hiddenAt=document.hidden?Date.now():0;
 var HEARTBEAT_MS=1000;          // 应用层心跳周期
-var HEARTBEAT_TIMEOUT_MS=4000;  // 超过该时间没收到任何数据，判定链路已死
-var CONNECT_TIMEOUT_MS=4000;    // WebSocket 握手超时
-var RECONNECT_DELAY_MS=1000;    // 固定重连间隔，避免退避导致恢复快慢不定
+var HEARTBEAT_TIMEOUT_MS=12000;
+var CONNECT_TIMEOUT_MS=8000;
+var retryCount=0, switchNotice='', networkState=null, statusRead=0;
 var LINK_RTT_WINDOW=4;          // 取最近 N 次心跳 RTT 的平均值
 var LINK_BAD_RTT_MS=150;        // 最近几次心跳平均 RTT 超过该值，判定信号弱
 var LINK_BAD_PEAK_MS=300;       // 最近 2 次心跳中有单次 RTT 超过该值，判定信号弱
-var LINK_BAD_SILENCE_MS=1800;   // 约 2 次心跳没收到 pong，判定信号弱
+var LINK_BAD_SILENCE_MS=2000;   // 约 2 次心跳没收到 pong，判定信号弱
 var MAX_LOG=500;
 var MAX_COMMAND_BYTES=255;
 
@@ -367,7 +392,45 @@ var linkBad=false;
 var linkBadStreak=0;
 var linkGoodStreak=0;
 
+function readNetwork(socket){
+  if(typeof fetch!=='function'||switchNotice||ws!==socket)return;
+  var request=++statusRead;
+  var action=document.getElementById('net-switch');
+  var mode=document.getElementById('net-mode'), detail=document.getElementById('net-detail');
+  var controller=new AbortController();
+  var timer=setTimeout(function(){controller.abort()},5000);
+  fetch('/api/network/status',{cache:'no-store',signal:controller.signal})
+    .then(function(r){if(!r.ok)throw Error();return r.json()})
+    .then(function(n){
+      if(socket!==ws||request!==statusRead||switchNotice)return;
+      if(n.mode!=='ap'&&n.mode!=='sta')throw Error();
+      networkState=n;
+      var ap=n.mode==='ap';
+      mode.textContent=ap?'AP · 魔杖热点':'STA · 家庭 Wi-Fi';
+      detail.textContent=ap?(n.ap_started?'热点已开启 · '+n.clients+' 个客户端':'热点正在启动')+
+        ' · 家庭 Wi-Fi 已停用':n.connected?'已连接 · '+n.ip+(n.last_rssi==null?'':' · '+n.last_rssi+' dBm'):
+        n.phase==='backoff'?'等待重连 · '+Math.ceil(n.retry_ms/1000)+' 秒':'正在连接家庭 Wi-Fi';
+      action.textContent=ap?'切换到 STA 家庭 Wi-Fi 模式':'切换到 AP 热点模式';
+      action.disabled=ap&&!n.configured;
+      if(action.disabled)detail.textContent+='。请在参数配置中保存家庭 Wi-Fi 并重启。';
+    }).catch(function(){
+      if(socket!==ws||request!==statusRead||switchNotice)return;
+      networkState=null;action.disabled=true;
+      mode.textContent='暂未读到设备网络状态';detail.textContent='等待刷新，也可双击魔杖底部按钮切换。';
+    }).finally(function(){clearTimeout(timer)});
+}
+function switchNetwork(){
+  if(!networkState||switchNotice)return;
+  sendCmd(networkState.mode==='ap'?'network sta':'network ap');
+}
 function setWsStatus(state,text){
+  if(switchNotice){state='off';text='网络切换中'}
+  if(state==='off'){
+    networkState=null;
+    document.getElementById('net-switch').disabled=true;
+    document.getElementById('net-mode').textContent=switchNotice?'请切换电脑或手机的 Wi-Fi':'设备当前状态未知';
+    document.getElementById('net-detail').textContent=switchNotice||'控制台连接中断，等待重新连接。';
+  }
   document.getElementById('ws-dot').className='status-dot '+state;
   document.getElementById('ws-status').textContent=text;
   // 断开时电量/电压置灰，提示当前显示的是断连前的旧数据
@@ -446,7 +509,7 @@ function handleCtrlMessage(msg){
   var ts=parseInt(parts[2],10);
   if(!ts)return;
   var rtt=Date.now()-ts;
-  if(rtt<0||rtt>10000)return; // 丢弃异常样本
+  if(rtt<0||rtt>HEARTBEAT_TIMEOUT_MS)return; // 丢弃异常样本
   lastPongAt=Date.now();
   rttSamples.push(rtt);
   if(rttSamples.length>LINK_RTT_WINDOW)rttSamples.shift();
@@ -455,6 +518,9 @@ function handleCtrlMessage(msg){
 function updateLinkQuality(){
   if(!ws||ws.readyState!==WebSocket.OPEN)return;
   var now=Date.now();
+  var quiet=now-lastSeen;
+  if(quiet>=5000){linkBad=true;setWsStatus('warn','设备暂未响应');return}
+  if(quiet>=LINK_BAD_SILENCE_MS){linkBad=true;setWsStatus('warn','网络延迟较高');return}
   var sum=0;
   for(var i=0;i<rttSamples.length;i++)sum+=rttSamples[i];
   var avg=rttSamples.length?sum/rttSamples.length:0;
@@ -472,20 +538,22 @@ function updateLinkQuality(){
   // 滞回：连续 2 次判定差才变黄，连续 3 次恢复正常才变绿，避免状态闪烁
   if(!linkBad&&linkBadStreak>=2){
     linkBad=true;
-    setWsStatus('warn','信号弱');
+    setWsStatus('warn','网络延迟较高');
   }else if(linkBad&&linkGoodStreak>=3){
     linkBad=false;
     setWsStatus('on','已连接');
   }
 }
 function scheduleReconnect(){
-  if(reconnectTimer)return;
+  if(reconnectTimer||switchNotice)return;
+  var delay=1000*Math.pow(2,Math.min(retryCount++,3));
   reconnectTimer=setTimeout(function(){
     reconnectTimer=null;
     connect();
-  },RECONNECT_DELAY_MS);
+  },delay);
 }
 function retryNow(){
+  if(switchNotice||reconnectTimer)return;
   // 网络/页面重新可用时立即尝试，不必等当前的重连定时器
   if(ws&&(ws.readyState===WebSocket.CONNECTING||ws.readyState===WebSocket.OPEN))return;
   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}
@@ -499,16 +567,17 @@ function dropSocket(){
   if(old){try{old.close()}catch(e){}}
   if(reconnectTimer){clearTimeout(reconnectTimer);reconnectTimer=null}
   resetLinkQuality();
-  setWsStatus('off','重连中...');
+  setWsStatus('off','控制台连接中断 · 重连中');
   scheduleReconnect();
 }
 function connect(){
+  if(switchNotice)return;
   // 单飞：同一时刻只允许存在一个连接/握手。旧实现用 setInterval 反复
   // 调用 connect()，而握手可能挂起十几秒，会叠加出大量半开 socket；
   // 网络恢复时它们同时完成握手，表现为一次性刷出很多 "Client # connected"。
   if(ws&&(ws.readyState===WebSocket.CONNECTING||ws.readyState===WebSocket.OPEN))return;
   if(ws){try{ws.close()}catch(e){}ws=null}
-  setWsStatus('off','重连中...');
+  setWsStatus('off','控制台连接中断 · 重连中');
   var socket;
   try{
     socket=new WebSocket('ws://'+location.host+'/ws');
@@ -523,12 +592,14 @@ function connect(){
     resetLinkQuality();
     lastSeen=Date.now();
     lastPongAt=lastSeen;
+    readNetwork(socket);
     setWsStatus('on','已连接');
     sendHeartbeat();
   };
   socket.onmessage=function(e){
     if(ws!==socket)return;
     lastSeen=Date.now();
+    retryCount=0;
     // \x01 开头是服务端心跳等控制消息，只用于链路质量判断，不写入终端
     if(e.data.charCodeAt(0)===1){handleCtrlMessage(e.data);return}
     appendLog(e.data);
@@ -541,7 +612,7 @@ function connect(){
     if(ws!==socket)return;
     ws=null;
     resetLinkQuality();
-    setWsStatus('off','重连中...');
+    setWsStatus('off','控制台连接中断 · 重连中');
     scheduleReconnect();
   };
 }
@@ -549,14 +620,14 @@ function connect(){
 // 看门狗：主动发送心跳，并检测"僵尸连接"——
 // 设备重启/AP 消失时 TCP 可能长时间不报错，页面会一直误显示"已连接"
 setInterval(function(){
-  if(document.hidden)return; // 后台标签页定时器会被浏览器节流，不能据此判断断线
+  if(switchNotice||document.hidden)return; // 后台标签页定时器会被浏览器节流，不能据此判断断线
   var now=Date.now();
   if(!ws){scheduleReconnect();return}
   if(ws.readyState===WebSocket.CONNECTING){
-    if(now-connectingSince>CONNECT_TIMEOUT_MS)dropSocket();
+    if(now-connectingSince>=CONNECT_TIMEOUT_MS)dropSocket();
   }else if(ws.readyState===WebSocket.OPEN){
     updateLinkQuality();
-    if(now-lastSeen>HEARTBEAT_TIMEOUT_MS){
+    if(now-lastSeen>=HEARTBEAT_TIMEOUT_MS){
       dropSocket();
     }else if(now-lastPing>=HEARTBEAT_MS){
       sendHeartbeat();
@@ -580,7 +651,7 @@ document.addEventListener('visibilitychange',function(){
       lastPongAt=now;
       rttSamples=[];
     }
-    if(now-lastSeen>HEARTBEAT_TIMEOUT_MS){
+    if(now-lastSeen>=HEARTBEAT_TIMEOUT_MS){
       dropSocket();
     }else{
       sendHeartbeat();
@@ -589,6 +660,9 @@ document.addEventListener('visibilitychange',function(){
 });
 
 // 网络恢复 / 窗口重新获得焦点时立即重试，缩短连接恢复等待
+setInterval(function(){
+  if(!document.hidden&&ws&&ws.readyState===WebSocket.OPEN&&!switchNotice)readNetwork(ws);
+},10000);
 window.addEventListener('online',retryNow);
 window.addEventListener('focus',retryNow);
 function sendCmd(cmd,keepWhitespace){
@@ -602,6 +676,19 @@ function sendCmd(cmd,keepWhitespace){
   if(!ws||ws.readyState!==WebSocket.OPEN){
     appendLog('[Web] 未连接，命令未发送。\n');
     return false;
+  }
+  var target=cmd.trim().match(/^(network\s+(sta|ap)|wifi|ap)$/);
+  if(target){
+    var sta=target[2]==='sta'||target[1]==='wifi';
+    if(!networkState || switchNotice || (sta&&!networkState.configured))return false;
+    if(networkState.mode===(sta?'sta':'ap'))return true;
+    var note=sta?'请连接家庭 Wi-Fi，再用魔杖的家庭网络地址打开控制台。若连接失败，双击底部按钮可返回热点。':
+      '请连接魔杖热点，再访问 http://192.168.4.1/ 。';
+    if(!confirm('切换网络会断开当前页面并中止进行中的采集。\n'+note))return false;
+    ws.send(sta?'network sta':'network ap');
+    switchNotice=note+' 如未切换，请手动刷新页面核对。';
+    setWsStatus('off','网络切换中');
+    return true;
   }
   ws.send(cmd);
   return true;
@@ -640,18 +727,8 @@ for(var mapAppIndex=0;mapAppIndex<MAP_APP_INFO.length;mapAppIndex++){
 var mapListEl=document.getElementById('map-list');
 var mapStatusEl=document.getElementById('map-status');
 var mapRows=[];
-var mapListActive=false;
-var mapListRemain=0;
-var mapListTimer=null;
 var mapSavePending=[];
-var mapBulkQueue=[];      // 批量保存待发送的 {row,cmd}
-var mapBulkActive=false;
-var mapBulkCurrent=-1;
-var mapBulkTotal=0;
-var mapBulkSent=0;
-var mapBulkFail=0;
-var mapBulkTimer=null;
-
+function cancelMapBulk(){}
 function setSubpageStatus(el,text,kind){
   el.textContent=text||'';
   el.className='subpage-status'+(kind?' '+kind:'');
@@ -662,7 +739,7 @@ function openCtrlPage(name){
   document.getElementById('ctrl-main').classList.remove('active');
   document.getElementById('ctrl-map').classList.toggle('active',name==='map');
   document.getElementById('ctrl-config').classList.toggle('active',name==='config');
-  if(name==='map')requestMapList();
+  if(name==='map'){if(!bindingDirty)requestMapList();}
   else requestConfigList();
 }
 
@@ -676,305 +753,119 @@ function closeCtrlPage(){
 }
 
 // ---------- 手势绑定 ----------
-function mapAppInfo(app){
-  if(MAP_APP_LOOKUP[app])return MAP_APP_LOOKUP[app];
-  return {value:app,label:app+'（未知）',param:true,placeholder:'参数'};
+// Binding configuration uses a single versioned transaction, independent of terminal output.
+var bindingState=null, bindingBusy=false, bindingDirty=false;
+const gestures44=['十字','逆时针两圈','顺时针两圈','向上敲两下','向下敲两下','向左敲两下','向右敲两下','无限符号','数字 8','字母 VL','三角形向下收尾','字母 k','字母 g'];
+const fieldNames44={colors:'颜色（逗号分隔）',brightness:'亮度（0～255）',duration_ms:'时长 ms',period_ms:'周期 ms',start_led:'起始灯珠',end_led:'结束灯珠',tail:'拖尾',direction:'方向',asset_id:'光绘图案',reverse:'反向'};
+function mapNote(text,kind){setSubpageStatus(mapStatusEl,text,kind||'')}
+async function mapJson(path,opts){
+  const response=await fetch('/api/'+path,Object.assign({cache:'no-store'},opts));
+  if(!response.ok)throw Error(response.status===409?'设备或配置版本已变更，请核对草稿后刷新':'设备拒绝操作 '+response.status);
+  return response.json();
 }
-
-function ensureMapAppOption(row,app){
-  if(app===''||MAP_APP_LOOKUP[app]||row.knownApps[app])return;
-  var opt=document.createElement('option');
-  opt.value=app;
-  opt.textContent=app+'（未知）';
-  row.select.appendChild(opt);
-  row.knownApps[app]=true;
+function mapBusy(active){
+  bindingBusy=active;
+  document.querySelectorAll('#ctrl-map input,#ctrl-map select,#ctrl-map button').forEach(el=>el.disabled=active);
 }
-
-function updateMapParamField(row,keepValue){
-  var app=row.select.value;
-  var info=mapAppInfo(app);
-  // keepValue 仅在回显 map list 时为 true；用户切换 APP 时必须清空输入框，
-  // 否则上一个应用的参数会残留，看起来像是新应用的参数。
-  if(!keepValue)row.input.value='';
-  if(app===''){
-    row.input.disabled=true;
-    row.input.placeholder='未绑定';
-    return;
-  }
-  if(!info.param){
-    row.input.disabled=true;
-    row.input.placeholder='此应用无参数';
-    return;
-  }
-  row.input.disabled=false;
-  row.input.placeholder=info.placeholder||'参数';
+async function requestMapList(){
+  if(bindingBusy || (bindingDirty && !confirm('重新读取将放弃本页未保存的修改，继续吗？')))return;
+  mapBusy(true);mapNote('正在核对设备和绑定…');
+  try {
+    const status=await mapJson('runtime/status');
+    const table=await mapJson('gesture-bindings');
+    const catalog=await mapJson('effect-catalog');
+    const assets=await mapJson('pov-catalog');
+    if(table.bindings.length!==13 || status.bindings_revision!==table.revision)throw Error('绑定变化，请重新读取');
+    bindingState={status,table,catalog,assets};
+    bindingDirty=false;
+    renderBindings();
+    mapNote('绑定版本 '+table.revision+' · '+status.device_id+(table.config_error?' · 配置损坏，请恢复默认值':''));
+  } catch(e){mapNote(e.message,'error')}
+  finally {mapBusy(false)}
 }
-
-function createMapRow(index){
-  var rowEl=document.createElement('div');
-  rowEl.className='cfg-row map-row';
-
-  var label=document.createElement('span');
-  label.className='cfg-label';
-  label.textContent='手势 '+index;
-
-  var select=document.createElement('select');
-  for(var i=0;i<MAP_APP_INFO.length;i++){
-    var opt=document.createElement('option');
-    opt.value=MAP_APP_INFO[i].value;
-    opt.textContent=MAP_APP_INFO[i].label;
-    select.appendChild(opt);
-  }
-
-  var input=document.createElement('input');
-  input.type='text';
-  input.maxLength=127;
-  input.autocomplete='off';
-  input.spellcheck=false;
-
-  var button=document.createElement('button');
-  button.type='button';
-  button.textContent='保存';
-
-  rowEl.appendChild(label);
-  rowEl.appendChild(select);
-  rowEl.appendChild(input);
-  rowEl.appendChild(button);
-  mapListEl.appendChild(rowEl);
-
-  var row={index:index,el:rowEl,select:select,input:input,button:button,knownApps:{},dirty:false};
-  select.addEventListener('change',function(){
-    row.dirty=true;
-    updateMapParamField(row,false);
-    rowEl.classList.remove('saved','failed');
-  });
-  input.addEventListener('input',function(){
-    row.dirty=true;
-    rowEl.classList.remove('saved','failed');
-  });
-  button.addEventListener('click',function(){saveMapRow(row)});
-  updateMapParamField(row,false);
-  return row;
-}
-
-function ensureMapRow(index){
-  while(mapRows.length<=index)mapRows.push(createMapRow(mapRows.length));
-  return mapRows[index];
-}
-
-function clearMapRows(count){
+function renderBindings(){
+  const {table,catalog,assets}=bindingState;
   mapListEl.replaceChildren();
-  mapRows=[];
-  for(var i=0;i<count;i++)ensureMapRow(i);
-}
-
-function requestMapList(){
-  cancelMapBulk();
-  mapSavePending=[];
-  mapListActive=false;
-  mapListRemain=0;
-  if(mapListTimer){clearTimeout(mapListTimer);mapListTimer=null}
-  setSubpageStatus(mapStatusEl,'正在读取手势绑定…','pending');
-  if(!sendCmd('map list'))setSubpageStatus(mapStatusEl,'未连接，无法读取','error');
-}
-
-function scheduleMapListTimeout(){
-  if(mapListTimer)clearTimeout(mapListTimer);
-  mapListTimer=setTimeout(function(){
-    mapListTimer=null;
-    if(mapListActive){
-      mapListActive=false;
-      setSubpageStatus(mapStatusEl,'读取结束（部分行未收到，可点刷新重试）','error');
+  for(const row of table.bindings){
+    const card=document.createElement('details'), label=document.createElement('summary');
+    card.append(label);mapListEl.append(card);
+    function summary(){
+      const fn=MAP_APP_LOOKUP[row.function.type==='none'?'':row.function.type];
+      const effect=catalog.effects.find(e=>e.type===row.light.type);
+      const asset=assets.assets.find(a=>a.id===row.light.params.asset_id);
+      label.textContent=row.id+' '+gestures44[row.id]+' · '+(row.enabled?'启用':'已禁用')+' · '+
+         (row.function.type==='none'?'无功能':fn?fn.label:row.function.type)+' · '+
+         (asset?asset.name:effect?effect.name:row.light.type);
     }
-  },1500);
-}
-
-function finishMapList(){
-  if(mapListTimer){clearTimeout(mapListTimer);mapListTimer=null}
-  setSubpageStatus(mapStatusEl,'已读取 '+mapRows.length+' 个手势绑定');
-}
-
-function parseMapBindingLine(line){
-  if(line==='Gesture mappings are unavailable'){
-    mapListActive=false;
-    setSubpageStatus(mapStatusEl,'手势映射表不可用','error');
-    return true;
-  }
-  var header=line.match(/^Gesture bindings \((\d+)\):$/);
-  if(header){
-    var count=parseInt(header[1],10);
-    clearMapRows(count);
-    mapListActive=count>0;
-    mapListRemain=count;
-    if(count>0)setSubpageStatus(mapStatusEl,'正在读取手势绑定…','pending');
-    else setSubpageStatus(mapStatusEl,'当前没有可绑定的手势');
-    scheduleMapListTimeout();
-    return true;
-  }
-  if(!mapListActive)return false;
-  var m=line.match(/^  \[(\d+)\] (.*)$/);
-  if(!m)return false;
-  var index=parseInt(m[1],10);
-  var rest=m[2];
-  var app='',param='';
-  if(rest!=='<unbound>'){
-    var parts=rest.match(/^(\S+)(?: "(.*)")?$/);
-    if(parts){
-      app=parts[1];
-      if(parts[2]!==undefined)param=parts[2];
-    }else{
-      app=rest;
+    function change(){
+      bindingDirty=true;summary();mapNote('有未保存的修改 · 保存后立即生效，无需 OTA');
     }
-  }
-  var row=ensureMapRow(index);
-  ensureMapAppOption(row,app);
-  row.select.value=app;
-  row.input.value=param;
-  updateMapParamField(row,true);
-  row.el.classList.remove('saved','failed');
-  row.dirty=false;
-  if(mapListRemain>0)mapListRemain--;
-  if(mapListRemain===0){
-    mapListActive=false;
-    finishMapList();
-  }else{
-    scheduleMapListTimeout();
-  }
-  return true;
-}
-
-function mapRowCommand(row){
-  var app=row.select.value;
-  var info=mapAppInfo(app);
-  var param=row.input.value;
-  if(app==='')return {cmd:'map clear '+row.index};
-  if(info.param&&param==='')return {needParam:true};
-  if(info.param)return {cmd:'map bind '+row.index+' '+app+' '+param};
-  return {cmd:'map bind '+row.index+' '+app};
-}
-
-function saveMapRow(row){
-  if(mapBulkActive){
-    setSubpageStatus(mapStatusEl,'正在批量保存，请稍候…','pending');
-    return;
-  }
-  var plan=mapRowCommand(row);
-  if(plan.needParam){
-    row.el.classList.add('failed');
-    setSubpageStatus(mapStatusEl,'手势 '+row.index+' 的 APP 需要参数','error');
-    return;
-  }
-  if(!sendCmd(plan.cmd)){
-    setSubpageStatus(mapStatusEl,'未连接，命令未发送','error');
-    return;
-  }
-  row.el.classList.remove('saved','failed');
-  mapSavePending.push(row.index);
-  setSubpageStatus(mapStatusEl,'手势 '+row.index+'：已发送 '+plan.cmd,'pending');
-}
-
-// 一次性保存所有改动过的行。固件命令队列只有 4 格且满了会直接拒绝，
-// 因此这里逐条发送，收到上一条结果后再发下一条。
-function saveAllMap(){
-  if(mapBulkActive){
-    setSubpageStatus(mapStatusEl,'正在批量保存，请稍候…','pending');
-    return;
-  }
-  if(mapListActive){
-    setSubpageStatus(mapStatusEl,'正在读取手势绑定，请稍候…','pending');
-    return;
-  }
-  if(mapSavePending.length){
-    setSubpageStatus(mapStatusEl,'有保存命令尚未完成，请稍候再试','pending');
-    return;
-  }
-  var queue=[];
-  var badRow=null;
-  for(var i=0;i<mapRows.length;i++){
-    var row=mapRows[i];
-    if(!row.dirty)continue;
-    var plan=mapRowCommand(row);
-    if(plan.needParam){badRow=row;break}
-    queue.push({row:row,cmd:plan.cmd});
-  }
-  if(badRow){
-    badRow.el.classList.remove('saved');
-    badRow.el.classList.add('failed');
-    setSubpageStatus(mapStatusEl,'手势 '+badRow.index+' 的 APP 需要参数，未保存任何修改','error');
-    return;
-  }
-  if(!queue.length){
-    setSubpageStatus(mapStatusEl,'没有需要保存的修改','');
-    return;
-  }
-  mapBulkQueue=queue;
-  mapBulkTotal=queue.length;
-  mapBulkSent=0;
-  mapBulkFail=0;
-  mapBulkActive=true;
-  sendNextMapBulk();
-}
-
-function sendNextMapBulk(){
-  if(mapBulkTimer){clearTimeout(mapBulkTimer);mapBulkTimer=null}
-  if(!mapBulkActive)return;
-  if(!mapBulkQueue.length){
-    mapBulkActive=false;
-    mapBulkCurrent=-1;
-    if(mapBulkFail>0)setSubpageStatus(mapStatusEl,'批量保存完成：'+mapBulkSent+' 项中 '+mapBulkFail+' 项失败，失败行已标红','error');
-    else setSubpageStatus(mapStatusEl,'批量保存完成：共 '+mapBulkSent+' 项，全部成功','');
-    return;
-  }
-  var item=mapBulkQueue.shift();
-  if(!sendCmd(item.cmd)){
-    mapBulkActive=false;
-    mapBulkQueue=[];
-    mapBulkCurrent=-1;
-    mapSavePending=[];
-    setSubpageStatus(mapStatusEl,'未连接，批量保存已中止（已发送 '+mapBulkSent+'/'+mapBulkTotal+'）','error');
-    return;
-  }
-  mapBulkSent++;
-  mapBulkCurrent=item.row.index;
-  mapSavePending.push(item.row.index);
-  setSubpageStatus(mapStatusEl,'正在保存 '+mapBulkSent+'/'+mapBulkTotal+'：手势 '+item.row.index,'pending');
-  // 设备无响应时按失败处理，避免整个批量流程卡住
-  mapBulkTimer=setTimeout(function(){
-    mapBulkTimer=null;
-    if(mapBulkActive)markMapRowSaved(item.row.index,false,'设备无响应');
-  },3000);
-}
-
-function cancelMapBulk(){
-  if(!mapBulkActive)return;
-  if(mapBulkTimer){clearTimeout(mapBulkTimer);mapBulkTimer=null}
-  mapBulkActive=false;
-  mapBulkQueue=[];
-  mapBulkCurrent=-1;
-  mapSavePending=[];
-}
-
-function markMapRowSaved(index,ok,detail){
-  var pos=mapSavePending.indexOf(index);
-  if(pos>=0)mapSavePending.splice(pos,1);
-  var row=mapRows[index];
-  if(row){
-    row.el.classList.remove(ok?'failed':'saved');
-    row.el.classList.add(ok?'saved':'failed');
-    if(ok)row.dirty=false;
-  }
-  if(mapBulkActive){
-    // 只让当前在途命令的回应推进队列，迟到的旧回应不重复触发发送
-    if(mapBulkCurrent===index){
-      mapBulkCurrent=-1;
-      if(!ok)mapBulkFail++;
-      sendNextMapBulk();
+    function field(parent,name,value,choices,callback){
+      const box=document.createElement('label'),el=document.createElement(choices?'select':'input');
+      box.textContent=name;
+      if(choices)for(const [k,title] of choices)el.add(new Option(title,k));
+      if(typeof value==='boolean'){el.type='checkbox';el.checked=value}
+      else el.value=Array.isArray(value)?value.join(', '):value;
+      el.addEventListener(choices||el.type==='checkbox'?'change':'input',()=>{
+        callback(el.type==='checkbox'?el.checked:el.value);change();
+      });
+      box.append(el);parent.append(box);
+      return box;
     }
-    return;
+    field(card,'启用',row.enabled,null,v=>row.enabled=v);
+    const fnChoices=catalog.function_types.map(k=>[k,k==='none'?'无功能':MAP_APP_LOOKUP[k]?.label||k]);
+    field(card,'功能',row.function.type,fnChoices,v=>{
+      row.function={type:v,parameter:''};parameter.querySelector('input').value='';updateParameter();
+    });
+    const parameter=field(card,'功能参数',row.function.parameter,null,v=>row.function.parameter=v);
+    function updateParameter(){parameter.hidden=!['espnow','ha','ble_keyboard'].includes(row.function.type)}
+    updateParameter();
+    const params=document.createElement('div');
+    field(card,'灯效',row.light.type,catalog.effects.map(e=>[e.type,e.name]),v=>{
+      const entry=catalog.effects.find(e=>e.type===v);
+      row.light={type:v,params:JSON.parse(JSON.stringify(entry.defaults))};draw();
+    });
+    card.append(params);
+    function draw(){
+      params.replaceChildren();
+      const p=row.light.params;
+      const entry=catalog.effects.find(e=>e.type===row.light.type);
+      for(const k of entry.editable_params){
+        const opts=k==='asset_id'?assets.assets.map(a=>[a.id,a.name]):
+                   k==='direction'?[['forward','正向'],['reverse','反向']]:null;
+        field(params,fieldNames44[k]||k,p[k],opts,v=>{
+          p[k]=k==='colors'?v.split(',').map(c=>c.trim().toUpperCase()):
+               ['asset_id','direction','reverse'].includes(k)?v:v.trim()===''?null:Number(v);
+        });
+      }
+    }
+    draw();summary();
   }
-  setSubpageStatus(mapStatusEl,'手势 '+index+(ok?' 已保存':' 保存失败'+(detail?'：'+detail:'')),ok?'':'error');
 }
-
+async function saveAllMap(reset=false){
+  if(!bindingState || bindingBusy)return;
+  const {status,table}=bindingState;
+  if(!reset&&!bindingDirty)return mapNote('没有修改');
+  if(!reset&&!table.bindings.some(r=>r.enabled))return mapNote('请至少启用一个手势','error');
+  if(!reset&&table.bindings.some(r=>r.light.type==='pov'&&['ble_mouse','ble_knob'].includes(r.function.type)))
+    return mapNote('鼠标和旋钮不能同时绑定光绘','error');
+  if(!confirm(reset?'恢复原厂绑定将改变全部功能（包括蓝牙快捷键），继续吗？':'将当前修改保存到魔杖，立即生效，继续吗？'))return;
+  mapBusy(true);
+  try {
+    const state=await mapJson('device/state');
+    if(state.session_id||state.transitioning||['mouse','knob','pov','view'].includes(state.actual_mode))throw Error('请先退出当前模式');
+    const body={expected_revision:table.revision,bindings:table.bindings,device_id:status.device_id,boot_id:status.boot_id};
+    if(reset){body.reset=true;body.factory_defaults=true}
+    const reply=await mapJson('gesture-bindings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const current=await mapJson('gesture-bindings');
+    if(reply.revision!==table.revision+1||reply.revision!==current.revision||
+       JSON.stringify(reply.bindings)!==JSON.stringify(current.bindings))throw Error('回读不一致');
+    bindingState.table=current;bindingDirty=false;renderBindings();mapNote('已保存并回读，版本 '+current.revision,'ok');
+  } catch(e){mapNote(e.message+' · 草稿保留，先核对杖上配置，不自动重发','error')}
+  finally {mapBusy(false)}
+}
+window.addEventListener('beforeunload',e=>{if(bindingDirty){e.preventDefault();e.returnValue=''}});
+function markMapRowSaved(){mapNote('终端已修改绑定，请核对草稿后刷新','pending')}
 function processMapResult(line){
   var m=line.match(/^Saved: gesture (\d+)/);
   if(m){markMapRowSaved(parseInt(m[1],10),true);return true}
@@ -1000,18 +891,7 @@ function processMapResult(line){
   return false;
 }
 
-function mapReset(){
-  if(mapBulkActive){
-    setSubpageStatus(mapStatusEl,'正在批量保存，请稍候…','pending');
-    return;
-  }
-  if(!confirm('恢复默认的手势绑定？当前绑定将被覆盖。'))return;
-  if(!sendCmd('map reset')){
-    setSubpageStatus(mapStatusEl,'未连接，命令未发送','error');
-    return;
-  }
-  setSubpageStatus(mapStatusEl,'正在恢复默认手势绑定…','pending');
-}
+function mapReset(){saveAllMap(true)}
 
 // ---------- 参数配置 ----------
 var CONFIG_FIELDS=[
@@ -1369,7 +1249,7 @@ buildConfigRows();
 
 // 统一处理设备回显：只解析当前打开页面关心的行
 function processDeviceLine(line){
-  if(ctrlPage==='map')return parseMapBindingLine(line)||processMapResult(line);
+  if(ctrlPage==='map')return processMapResult(line);
   if(ctrlPage==='config')return parseConfigListLine(line)||processConfigResult(line);
   return false;
 }
@@ -1610,60 +1490,6 @@ static AsyncWebSocket webSocket("/ws");
 static bool webRunning = false;
 static bool webRoutesSet = false;
 
-// AP 侧 WebSocket 客户端登记：自愈只断开走 SoftAP 的页面，保留 STA 页面。
-// 只记录 client id——客户端对象可能随时被 AsyncTCP 任务销毁，不能存指针。
-#define AP_WEB_MAX_AP_CLIENTS 8
-static uint32_t s_ap_client_ids[AP_WEB_MAX_AP_CLIENTS] = {0};
-static SemaphoreHandle_t s_ap_client_lock = nullptr;
-
-static bool ip_is_ap_side(const IPAddress &ip)
-{
-  const IPAddress ap = WiFi.softAPIP();
-  return ip[0] == ap[0] && ip[1] == ap[1] && ip[2] == ap[2];
-}
-
-static void ap_web_track_client(AsyncWebSocketClient *client)
-{
-  if (s_ap_client_lock == nullptr || !ip_is_ap_side(client->remoteIP()))
-    return;
-
-  // SoftAP 最多 4 个客户端，8 个槽位足够；满了就放弃登记
-  xSemaphoreTake(s_ap_client_lock, portMAX_DELAY);
-  for (int i = 0; i < AP_WEB_MAX_AP_CLIENTS; ++i)
-  {
-    if (s_ap_client_ids[i] == 0)
-    {
-      s_ap_client_ids[i] = client->id();
-      break;
-    }
-  }
-  xSemaphoreGive(s_ap_client_lock);
-}
-
-static void ap_web_untrack_client(uint32_t id)
-{
-  if (s_ap_client_lock == nullptr)
-    return;
-
-  xSemaphoreTake(s_ap_client_lock, portMAX_DELAY);
-  for (int i = 0; i < AP_WEB_MAX_AP_CLIENTS; ++i)
-  {
-    if (s_ap_client_ids[i] == id)
-      s_ap_client_ids[i] = 0;
-  }
-  xSemaphoreGive(s_ap_client_lock);
-}
-
-static void ap_web_clear_tracked(void)
-{
-  if (s_ap_client_lock == nullptr)
-    return;
-
-  xSemaphoreTake(s_ap_client_lock, portMAX_DELAY);
-  memset(s_ap_client_ids, 0, sizeof(s_ap_client_ids));
-  xSemaphoreGive(s_ap_client_lock);
-}
-
 // 应用层心跳：0x01 开头的文本帧不进入终端日志，只用于判断链路质量
 static const uint8_t WS_CTRL_PREFIX = 0x01;
 static const char WS_CTRL_PING[] = "PING";
@@ -1675,13 +1501,13 @@ static void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
   switch (type)
   {
   case WS_EVT_CONNECT:
+    rt::log("console","ws_connected");
     // 不设置服务端 keepAlive：页面每 1s 发应用层心跳，额外 PING 只会增加 AP 下行流量
-    ap_web_track_client(client);
     DualSerial.printf("[Web] Client #%u connected\n", client->id());
     break;
 
   case WS_EVT_DISCONNECT:
-    ap_web_untrack_client(client->id());
+    rt::log("console","ws_disconnected");
     DualSerial.printf("[Web] Client #%u disconnected\n", client->id());
     break;
 
@@ -1745,26 +1571,88 @@ static void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client,
   }
 }
 
+static void send_v4_catalog(AsyncWebServerRequest *request, size_t (*render)(char *, size_t))
+{
+  constexpr size_t capacity = 24576;
+  std::shared_ptr<char> buffer(new (std::nothrow) char[capacity], std::default_delete<char[]>());
+  size_t length = buffer ? render(buffer.get(), capacity) : 0;
+  if (!length) { request->send(503, "application/json", "{\"error\":\"catalog_unavailable\"}"); return; }
+  auto *reply = request->beginResponse("application/json; charset=utf-8", length,
+      [buffer, length](uint8_t *out, size_t maximum, size_t index) -> size_t {
+        if (index >= length) return 0;
+        size_t count = std::min(maximum, length - index);
+        memcpy(out, buffer.get() + index, count);
+        return count;
+      });
+  reply->addHeader("Cache-Control", "no-store");
+  request->send(reply);
+}
+
+static void register_v4_binding_routes()
+{
+  webServer.on("/api/gesture-bindings", HTTP_GET, [](AsyncWebServerRequest *r) { send_v4_catalog(r, APP_binding_json); });
+  webServer.on("/api/effect-catalog", HTTP_GET, [](AsyncWebServerRequest *r) { send_v4_catalog(r, APP_effect_catalog_json); });
+  webServer.on("/api/pov-catalog", HTTP_GET, [](AsyncWebServerRequest *r) { send_v4_catalog(r, APP_pov_catalog_json); });
+  auto *handler = new AsyncCallbackJsonWebHandler("/api/gesture-bindings", [](AsyncWebServerRequest *r, JsonVariant &json) {
+    if (!json.is<JsonObject>()) { r->send(400, "application/json", "{\"error\":\"invalid_request\"}"); return; }
+    if (!json["device_id"].isNull() || !json["boot_id"].isNull()) {
+      char device[13]; device_identity_format(ESP.getEfuseMac(),device,sizeof(device));
+      if (!json["device_id"].is<const char *>() || strcmp(json["device_id"],device) ||
+          !json["boot_id"].is<uint32_t>() || json["boot_id"].as<uint32_t>()!=rt::boot()) {
+          r->send(409,"application/json","{\"error\":\"wrong_device\"}"); return;
+      }
+    }
+    if (device_control_mode_active(3) || device_control_mode_active(4) || device_control_mode_active(5) ||
+        device_control_mode_active(1)) {
+        r->send(409,"application/json","{\"error\":\"mode_active\"}"); return;
+    }
+    String content; serializeJson(json, content);
+    const char *error = nullptr;
+    if (!APP_binding_update_json(content.c_str(), content.length(), error)) {
+      JsonDocument result; result["error"] = error ? error : "invalid_binding";
+      String body; serializeJson(result, body);
+      int code = error && !strcmp(error,"revision_conflict") ? 409 : error && !strcmp(error,"storage_failed") ? 503 : 422;
+      r->send(code, "application/json", body); return;
+    }
+    send_v4_catalog(r, APP_binding_json);
+  });
+  handler->setMethod(HTTP_PUT); handler->setMaxContentLength(24576); webServer.addHandler(handler);
+}
+
 void ap_web_start(void)
 {
   if (webRunning)
     return;
 
-  if (s_ap_client_lock == nullptr)
-    s_ap_client_lock = xSemaphoreCreateMutex();
 
   if (!webRoutesSet)
   {
+    device_control_register_routes(webServer);
+    network_register_routes(webServer);
+    register_v4_binding_routes();
+    management_routes(webServer);
+    rt::routes(webServer);
     webSocket.onEvent(onWsEvent);
     webServer.addHandler(&webSocket);
 
+    webServer.on("/api/capabilities", HTTP_GET, [](AsyncWebServerRequest *request)
+                 {
+                   char json[1536];
+                   size_t count = imu_stream_capabilities_json(json, sizeof(json));
+                   AsyncWebServerResponse *response = request->beginResponse(
+                       count ? 200 : 503, "application/json; charset=utf-8",
+                       count ? String(json) : String("{\"error\":\"unavailable\"}"));
+                   response->addHeader("Cache-Control", "no-store");
+                   request->send(response);
+                 });
+
     // 根路径：返回内嵌网页
     // 禁止缓存，确保固件更新后浏览器拿到的是最新页面逻辑
-    // 用 _P 版本直接从 flash 流式发送，避免把整页复制到堆上（AP 模式堆紧张）
+    // 直接从 flash 流式发送，避免把整页复制到堆上（AP 模式堆紧张）
     webServer.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
                  {
                    AsyncWebServerResponse *response =
-                       request->beginResponse_P(200, "text/html; charset=utf-8", WEB_PAGE);
+                       request->beginResponse(200, "text/html; charset=utf-8", reinterpret_cast<const uint8_t *>(WEB_PAGE), sizeof(WEB_PAGE)-1);
                    response->addHeader("Cache-Control", "no-store");
                    request->send(response); });
 
@@ -1781,7 +1669,6 @@ void ap_web_stop(void)
   if (!webRunning)
     return;
 
-  ap_web_clear_tracked();
   webSocket.closeAll();
   webServer.end();
   webRunning = false;
@@ -1804,26 +1691,5 @@ void ap_web_print(const char *buffer, size_t length)
 
 void ap_web_close_all(void)
 {
-  if (!webRunning)
-    return;
-
-  if (s_ap_client_lock == nullptr)
-  {
-    webSocket.closeAll();
-    return;
-  }
-
-  uint32_t ids[AP_WEB_MAX_AP_CLIENTS];
-  xSemaphoreTake(s_ap_client_lock, portMAX_DELAY);
-  memcpy(ids, s_ap_client_ids, sizeof(ids));
-  memset(s_ap_client_ids, 0, sizeof(s_ap_client_ids));
-  xSemaphoreGive(s_ap_client_lock);
-
-  // close() 只是排队 close 帧；发送窗口卡死的客户端只能靠射频重启
-  // 和 AsyncTCP 5s ACK 超时回收，应用层无法安全地拿到对象做 abort()。
-  for (int i = 0; i < AP_WEB_MAX_AP_CLIENTS; ++i)
-  {
-    if (ids[i] != 0)
-      webSocket.close(ids[i]);
-  }
+  if (webRunning) webSocket.closeAll();
 }

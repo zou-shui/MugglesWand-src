@@ -56,3 +56,7 @@ bool device_config_reset(void);
 
 // config 命令入口（由 Console 调用）
 void device_config_console(const char *args);
+
+#include <mutex>
+std::recursive_mutex &device_config_mutex();
+uint32_t device_config_revision();

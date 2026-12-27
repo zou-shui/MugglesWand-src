@@ -38,6 +38,8 @@ public:
     int getDataFromRegisters(inv_imu_sensor_event_t &evt);
     int enableFifoInterrupt(uint8_t intpin, ICM42670_irq_handler handler, uint8_t fifo_watermark);
     int getDataFromFifo(ICM42670_sensor_event_cb event_cb);
+    int resetDataFifo();
+    int configureSampleTimestamp();
     bool isAccelDataValid(inv_imu_sensor_event_t *evt);
     bool isGyroDataValid(inv_imu_sensor_event_t *evt);
 

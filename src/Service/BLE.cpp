@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 #include "BLE.h"
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
@@ -206,12 +207,14 @@ class MyServerCallbacks : public NimBLEServerCallbacks
         // 低延迟连接参数：min=7.5ms, max=12.5ms, latency=0, timeout=1000ms
         // 为鼠标模式提供 ~80-133Hz 报告速率
         pServer->updateConnParams(connInfo.getConnHandle(), 6, 10, 0, 100);
+        rt::log("ble","connected",{},rt::Info);
         DualSerial.printf("[BLE] Client connected\n");
     }
 
     void onDisconnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo, int reason) override
     {
         _is_connected = false;
+        rt::log("ble","disconnected",{},rt::Info);
         DualSerial.printf("[BLE] Client disconnected\n");
         // 注意：如果 BLE 被主动 toggle 关闭，不需要在这里重新开启广播
         if (_is_ble_enabled)
@@ -391,6 +394,7 @@ bool ble_toggle(void)
                 0);                    // 固定在核心 0
         }
 
+        rt::log("ble","started",{},rt::Info);
         DualSerial.printf("[BLE] Service started, advertising as '%s'\n",
                           _device_name.c_str());
     }
@@ -436,6 +440,7 @@ bool ble_toggle(void)
         pMouseInput = nullptr;
         pConsumerInput = nullptr;
 
+        rt::log("ble","stopped",{},rt::Info);
         DualSerial.println("[BLE] Service stopped");
     }
 

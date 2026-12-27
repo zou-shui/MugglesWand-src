@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 #include "APP_HomeAssistant.h"
 
 #include "Config.h"
@@ -49,6 +50,7 @@ namespace
     struct HaEvent
     {
         char name[kEventNameMax + 1];
+        rt::Trace trace;
     };
 
     WiFiClient s_wifi_client;
@@ -128,7 +130,7 @@ namespace
             GestureBinding binding;
             if (!APP_binding_get(i, &binding))
                 continue;
-            if (strcmp(binding.app, "ha") != 0 ||
+            if (!binding.enabled || strcmp(binding.app, "ha") != 0 ||
                 !is_valid_event_name(binding.parameter))
                 continue;
 
@@ -148,6 +150,7 @@ namespace
         HaEvent event;
         while (xQueueReceive(s_outbox, &event, 0) == pdPASS)
         {
+            rt::log("mqtt","evicted",event.trace,rt::Error);
         }
     }
 
@@ -283,7 +286,7 @@ namespace
             }
 
             const bool is_ha =
-                strcmp(binding.app, "ha") == 0 &&
+                binding.enabled && strcmp(binding.app, "ha") == 0 &&
                 is_valid_event_name(binding.parameter);
 
             if (!is_ha)
@@ -356,7 +359,7 @@ namespace
         }
     }
 
-    void publish_event(const char *name)
+    void publish_event(const char *name,rt::Trace trace)
     {
         char payload[64];
         const int length = snprintf(payload, sizeof(payload),
@@ -367,10 +370,8 @@ namespace
         const bool event_ok = s_mqtt.publish(s_event_topic, payload, false);
         const bool trigger_ok = s_mqtt.publish(s_gesture_topic, name, false);
 
-        if (event_ok && trigger_ok)
-            DualSerial.printf("[HA] Event sent: %s\n", name);
-        else
-            DualSerial.printf("[HA] Publish failed: %s\n", name);
+        rt::log("mqtt",event_ok && trigger_ok ? "published_unconfirmed" : "publish_failed",
+                trace,event_ok && trigger_ok ? rt::Warn : rt::Error,event_ok,trigger_ok);
     }
 
     void publish_battery(void)
@@ -448,6 +449,7 @@ namespace
             s_discovery_dirty = true;
 
             s_mqtt.publish(s_availability_topic, "online", true);
+            rt::log("mqtt","connected",rt::current(),rt::Ok);
             DualSerial.printf("[HA] MQTT connected, base topic: %s\n",
                               s_base_topic);
             return;
@@ -462,6 +464,7 @@ namespace
             fast_retry ? kFastRetryDelayMs : s_backoff_ms;
 
         s_next_reconnect_ms = now + retry_delay_ms;
+        rt::log("mqtt","connect_failed",rt::current(),rt::Error);
         DualSerial.printf("[HA] MQTT connect failed (state %d), retry in %u ms\n",
                           s_mqtt.state(), (unsigned)retry_delay_ms);
 
@@ -503,6 +506,7 @@ namespace
                 if (s_mqtt_connected)
                 {
                     s_mqtt_connected = false;
+                    rt::log("mqtt","disconnected",rt::current(),rt::Error);
                     DualSerial.println("[HA] WiFi lost, MQTT offline");
                 }
 
@@ -519,6 +523,7 @@ namespace
 
             if (!s_mqtt.connected())
             {
+                if (s_mqtt_connected) rt::log("mqtt","disconnected",{},rt::Warn);
                 s_mqtt_connected = false;
                 clear_outbox();
 
@@ -558,7 +563,7 @@ namespace
             while (s_outbox != nullptr &&
                    xQueueReceive(s_outbox, &event, 0) == pdPASS)
             {
-                publish_event(event.name);
+                publish_event(event.name,event.trace);
             }
 
             if (s_battery_dirty || s_last_battery_ms == 0 ||
@@ -686,19 +691,22 @@ bool APP_HomeAssistant_execute(const char *parameter)
 
     if (!s_enabled || s_outbox == nullptr)
     {
+        rt::log("mqtt","not_configured",rt::current(),rt::Error);
         DualSerial.println("[HA] MQTT not configured, event ignored");
-        HAL::ws2812_start_fx(new AnimFlatline());
+        if (APP_binding_feedback_enabled()) HAL::ws2812_start_fx(new AnimFlatline());
         return false;
     }
 
     if (!s_mqtt_connected)
     {
+        rt::log("mqtt","offline",rt::current(),rt::Error);
         DualSerial.printf("[HA] MQTT offline, event '%s' dropped\n", parameter);
-        HAL::ws2812_start_fx(new AnimFlatline());
+        if (APP_binding_feedback_enabled()) HAL::ws2812_start_fx(new AnimFlatline());
         return false;
     }
 
     HaEvent event = {};
+    event.trace = rt::current();
     strncpy(event.name, parameter, kEventNameMax);
     event.name[kEventNameMax] = '\0';
 
@@ -706,18 +714,20 @@ bool APP_HomeAssistant_execute(const char *parameter)
     {
         // 队列满时丢弃最旧的事件，保证最新手势能发出去
         HaEvent dropped;
-        xQueueReceive(s_outbox, &dropped, 0);
+        if (xQueueReceive(s_outbox,&dropped,0) == pdPASS) rt::log("mqtt","evicted",dropped.trace,rt::Error);
 
         if (xQueueSend(s_outbox, &event, 0) != pdPASS)
         {
+            rt::log("mqtt","queue_failed",rt::current(),rt::Error);
             DualSerial.println("[HA] Event queue full, event dropped");
-            HAL::ws2812_start_fx(new AnimFlatline());
+            if (APP_binding_feedback_enabled()) HAL::ws2812_start_fx(new AnimFlatline());
             return false;
         }
     }
 
+    rt::log("mqtt","queued",event.trace);
     // 与 ESP-NOW 的发送成功反馈一致：白色光流
-    HAL::ws2812_start_fx(new AnimFlow(CRGB::White));
+    if (APP_binding_feedback_enabled()) HAL::ws2812_start_fx(new AnimFlow(CRGB::White));
     return true;
 }
 
@@ -757,6 +767,7 @@ void APP_HomeAssistant_console(const char *args)
                           s_mqtt_connected ? "connected" : "disconnected");
     }
 
+    network_print_summary();
     const bool sta_configured = network_is_sta_configured();
     const bool sta_enabled = network_is_sta_enabled();
     const bool sta_connected = network_is_sta_connected();
@@ -793,7 +804,7 @@ void APP_HomeAssistant_console(const char *args)
     {
         GestureBinding binding;
         if (APP_binding_get(i, &binding) &&
-            strcmp(binding.app, "ha") == 0)
+            binding.enabled && strcmp(binding.app, "ha") == 0)
         {
             ++ha_bindings;
         }
@@ -802,3 +813,5 @@ void APP_HomeAssistant_console(const char *args)
     DualSerial.printf("  Bindings : %u HA gesture(s) / %u total\n",
                       (unsigned)ha_bindings, (unsigned)total);
 }
+
+bool APP_mqtt_connected() { return s_enabled && s_mqtt_connected; }

@@ -119,7 +119,29 @@ int ICM42670::enableDataFromFifoInterrupt(uint8_t intpin, ICM42670_irq_handler h
     rc |= startAccel(100, 16);
     // Gyro ODR = 100 Hz and Full Scale Range = 2000 dps
     rc |= startGyro(100, 2000);
+    rc |= configureSampleTimestamp();
     return rc;
+}
+
+int ICM42670::configureSampleTimestamp()
+{
+    // Do not use MCU callback times: a single FIFO read can deliver a batch of
+    // historical samples. Absolute 16-us ticks wrap every 1.048576 seconds.
+    int rc = inv_imu_disable_fsync(&icm_driver);
+    if (rc != 0) return rc;
+    rc = inv_imu_set_timestamp_resolution(&icm_driver, TMST_CONFIG1_RESOL_16us);
+    if (rc != 0) return rc;
+    uint8_t config = 0;
+    rc = inv_imu_read_reg(&icm_driver, TMST_CONFIG1_MREG1, 1, &config);
+    if (rc != 0) return rc;
+    config &= ~TMST_CONFIG1_TMST_DELTA_EN_MASK;
+    config |= TMST_CONFIG1_TMST_EN;
+    return inv_imu_write_reg(&icm_driver, TMST_CONFIG1_MREG1, 1, &config);
+}
+
+int ICM42670::resetDataFifo()
+{
+    return inv_imu_reset_fifo(&icm_driver);
 }
 
 int ICM42670::startWakeOnMotion(uint8_t wom_threshold)

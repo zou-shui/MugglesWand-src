@@ -28,3 +28,5 @@ bool APP_HomeAssistant_execute(const char *parameter);
 
 // ha status：打印 WiFi/MQTT 连接状态、主题与 HA 绑定数量
 void APP_HomeAssistant_console(const char *args);
+
+bool APP_mqtt_connected();

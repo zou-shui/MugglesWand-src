@@ -1,19 +1,60 @@
 #include "gesture_buffer.h"
+#include <cstring>
 
 GestureBuffer g_gesture_buffer;
 
 void initGestureBuffer()
 {
+    if (g_gesture_buffer.mutex != nullptr)
+        return;
+    g_gesture_buffer.mutex = xSemaphoreCreateMutex();
+    if (g_gesture_buffer.mutex == nullptr)
+        return;
+    xSemaphoreTake(g_gesture_buffer.mutex, portMAX_DELAY);
     g_gesture_buffer.write_idx = 0;
     g_gesture_buffer.total_samples = 0;
     g_gesture_buffer.data_ready = false;
-    g_gesture_buffer.mutex = xSemaphoreCreateMutex();
     g_gesture_buffer.inference_task = nullptr;
+    g_gesture_buffer.enabled = false;
+    g_gesture_buffer.generation = 0;
+    g_gesture_buffer.pending_generation = 0;
+    xSemaphoreGive(g_gesture_buffer.mutex);
 }
 
-void addSample(float arg1, float arg2, bool en)
+void setGestureBufferEnabled(bool enabled)
 {
+    initGestureBuffer();
+    if (g_gesture_buffer.mutex == nullptr) return;
     xSemaphoreTake(g_gesture_buffer.mutex, portMAX_DELAY);
+    ++g_gesture_buffer.generation;
+    if (!g_gesture_buffer.generation) ++g_gesture_buffer.generation;
+    g_gesture_buffer.enabled = enabled;
+    g_gesture_buffer.data_ready = false;
+    g_gesture_buffer.write_idx = 0;
+    g_gesture_buffer.total_samples = 0;
+    xSemaphoreGive(g_gesture_buffer.mutex);
+}
+
+bool gestureGenerationIsCurrent(uint32_t generation)
+{
+    if (g_gesture_buffer.mutex == nullptr || !generation) return false;
+    xSemaphoreTake(g_gesture_buffer.mutex, portMAX_DELAY);
+    bool current = g_gesture_buffer.enabled && generation == g_gesture_buffer.generation;
+    xSemaphoreGive(g_gesture_buffer.mutex);
+    return current;
+}
+
+void addSample(float arg1, float arg2, bool en, uint32_t trigger)
+{
+    if (g_gesture_buffer.mutex == nullptr)
+        return;
+    xSemaphoreTake(g_gesture_buffer.mutex, portMAX_DELAY);
+
+    if (!g_gesture_buffer.enabled)
+    {
+        xSemaphoreGive(g_gesture_buffer.mutex);
+        return;
+    }
 
     // 1. 无论 en 为什么，先将数据存入循环历史缓冲区
     int widx = g_gesture_buffer.write_idx;
@@ -46,6 +87,8 @@ void addSample(float arg1, float arg2, bool en)
             }
 
             g_gesture_buffer.data_ready = true;
+            g_gesture_buffer.pending_trigger = trigger;
+            g_gesture_buffer.pending_generation = g_gesture_buffer.generation;
 
             // 通知推理任务
             if (g_gesture_buffer.inference_task != nullptr)
@@ -58,11 +101,13 @@ void addSample(float arg1, float arg2, bool en)
     xSemaphoreGive(g_gesture_buffer.mutex);
 }
 
-bool acquireBuffer(float **buffer_out)
+bool acquireBuffer(float *buffer_out, uint32_t& generation, uint32_t *trigger)
 {
+    if (g_gesture_buffer.mutex == nullptr || buffer_out == nullptr)
+        return false;
     xSemaphoreTake(g_gesture_buffer.mutex, portMAX_DELAY);
 
-    if (!g_gesture_buffer.data_ready)
+    if (!g_gesture_buffer.data_ready || !g_gesture_buffer.enabled)
     {
         xSemaphoreGive(g_gesture_buffer.mutex);
         return false;
@@ -71,9 +116,30 @@ bool acquireBuffer(float **buffer_out)
     // 标记为已读取
     g_gesture_buffer.data_ready = false;
 
-    // 返回线性整理好的推理缓冲区首地址
-    *buffer_out = &g_gesture_buffer.inference_data[0][0];
+    // The inference task owns this copy, including while Invoke() is running.
+    memcpy(buffer_out, g_gesture_buffer.inference_data, sizeof(g_gesture_buffer.inference_data));
+    generation = g_gesture_buffer.pending_generation;
+    if (trigger) *trigger = g_gesture_buffer.pending_trigger;
 
+    xSemaphoreGive(g_gesture_buffer.mutex);
+    return true;
+}
+
+bool submitGestureWindow(const float features[kWindowSize][kNumFeatures], uint32_t trigger)
+{
+    if (g_gesture_buffer.mutex == nullptr)
+        return false;
+    xSemaphoreTake(g_gesture_buffer.mutex, portMAX_DELAY);
+    if (!g_gesture_buffer.enabled || g_gesture_buffer.data_ready || g_gesture_buffer.inference_task == nullptr)
+    {
+        xSemaphoreGive(g_gesture_buffer.mutex);
+        return false;
+    }
+    memcpy(g_gesture_buffer.inference_data, features, sizeof(g_gesture_buffer.inference_data));
+    g_gesture_buffer.data_ready = true;
+    g_gesture_buffer.pending_trigger = trigger;
+    g_gesture_buffer.pending_generation = g_gesture_buffer.generation;
+    xTaskNotifyGive(g_gesture_buffer.inference_task);
     xSemaphoreGive(g_gesture_buffer.mutex);
     return true;
 }

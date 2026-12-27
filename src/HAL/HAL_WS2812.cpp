@@ -1,4 +1,5 @@
 #include "HAL.h"
+#include "Service/RuntimeLog.h"
 #include <Arduino.h>
 #include "Config.h"
 #include <FastLED.h>
@@ -17,22 +18,61 @@ static TaskHandle_t ws2812_task_handle = NULL;
 static AnimationBase *bg_layer = nullptr;      // 背景层（持续性，如充电、普通呼吸）
 static AnimationBase *fx_layer = nullptr;      // 特效层（一次性，如魔法光流 Flow）
 static AnimationBase *overlay_layer = nullptr; // 顶层覆盖（最高优先级，如手势指示灯）
+static AnimationBase *exclusive_layer = nullptr; // POV owns all pixels temporarily.
+static AnimationBase *illumination_layer = nullptr; // User persistent illumination.
+static AnimationBase *mode_layer = nullptr; // Mouse/knob/POV waiting indicator.
 
 // ==================== 多任务同步队列 ====================
 typedef enum
 {
     CMD_SET_BG,
     CMD_START_FX,
-    CMD_SET_OVERLAY
+    CMD_SET_OVERLAY,
+    CMD_SET_EXCLUSIVE,
+    CMD_SET_ILLUMINATION,
+    CMD_SET_MODE
 } layer_cmd_type_t;
 
 typedef struct
 {
     layer_cmd_type_t type;
     AnimationBase *anim_ptr;
+    rt::Trace trace;
 } layer_cmd_t;
 
 static QueueHandle_t layer_queue = NULL;
+
+namespace {
+struct Output {
+    rt::Layer layer;
+    rt::Trace trace;
+    bool started = false;
+    explicit Output(rt::Layer l) : layer(l) {}
+    void release(AnimationBase *&anim, const char *reason, rt::Level level) {
+        if (!anim) return;
+        rt::log("light",reason,trace,level,layer);
+        rt::layer(layer,trace,false);
+        delete anim;
+        anim = nullptr;
+        started = false;
+    }
+    void replace(AnimationBase *&anim, const layer_cmd_t &cmd) {
+        release(anim,cmd.anim_ptr ? "replaced" : "stopped",rt::Warn);
+        anim = cmd.anim_ptr;
+        trace = cmd.trace;
+        if (anim) anim->init();
+    }
+    void render(AnimationBase *anim) {
+        anim->update(leds,WS2812_LED_COUNT);
+        if (!started) {
+            started = true;
+            rt::log("light","render",trace,rt::Info,layer);
+            rt::layer(layer,trace,true);
+        }
+    }
+};
+Output fx(rt::Fx), pov_output(rt::Exclusive), illumination(rt::Illumination), indicator(rt::Indicator);
+}
 
 // ==================== 核心渲染任务循环 ====================
 static void ws2812_task(void *pvParameters)
@@ -61,14 +101,7 @@ static void ws2812_task(void *pvParameters)
                     bg_layer->init();
                 break;
 
-            case CMD_START_FX:
-                if (fx_layer)
-                    delete fx_layer;
-                fx_layer = cmd.anim_ptr;
-                if (fx_layer)
-                    fx_layer->init();
-                break;
-
+            case CMD_START_FX: fx.replace(fx_layer,cmd); break;
             case CMD_SET_OVERLAY:
                 if (overlay_layer)
                     delete overlay_layer;
@@ -76,11 +109,14 @@ static void ws2812_task(void *pvParameters)
                 if (overlay_layer)
                     overlay_layer->init();
                 break;
+            case CMD_SET_EXCLUSIVE: pov_output.replace(exclusive_layer,cmd); break;
+            case CMD_SET_ILLUMINATION: illumination.replace(illumination_layer,cmd); break;
+            case CMD_SET_MODE: indicator.replace(mode_layer,cmd); break;
             }
         }
 
         // 判断当前是否有任意一个图层在工作
-        bool has_active_animation = (bg_layer != nullptr || fx_layer != nullptr || overlay_layer != nullptr);
+        bool has_active_animation = (bg_layer || fx_layer || overlay_layer || exclusive_layer || illumination_layer || mode_layer);
 
         if (!has_active_animation)
         {
@@ -110,25 +146,23 @@ static void ws2812_task(void *pvParameters)
         fill_solid(leds, WS2812_LED_COUNT, CRGB::Black);
 
         // 3. 【渲染第一层】 背景层
-        if (bg_layer)
+        if (bg_layer && !exclusive_layer)
         {
             bg_layer->update(leds, WS2812_LED_COUNT);
         }
+        if (illumination_layer && !exclusive_layer)
+            illumination.render(illumination_layer);
 
         // 4. 【渲染第二层】 特效层 (覆盖或混合)
-        if (fx_layer)
+        if (fx_layer && !exclusive_layer)
         {
-            fx_layer->update(leds, WS2812_LED_COUNT);
-            // 如果是一次性动画（如Flow跑完了），引擎自动销毁释放内存，完美暴露出底色
-            if (fx_layer->finished())
-            {
-                delete fx_layer;
-                fx_layer = nullptr;
-            }
+            fx.render(fx_layer);
         }
+        if (mode_layer && !exclusive_layer)
+            indicator.render(mode_layer);
 
         // 5. 【渲染第三层】 顶层悬浮（强制覆盖，手势状态灯绝对可见）
-        if (overlay_layer)
+        if (overlay_layer && !exclusive_layer)
         {
             overlay_layer->update(leds, WS2812_LED_COUNT);
             if (overlay_layer->finished())
@@ -138,8 +172,15 @@ static void ws2812_task(void *pvParameters)
             }
         }
 
-        // 6. 刷向物理引脚驱动硬件
+        if (exclusive_layer) {
+            pov_output.render(exclusive_layer);
+        }
         FastLED.show();
+        // Mark completion only after the last rendered frame was submitted.
+        if (exclusive_layer && exclusive_layer->finished())
+            pov_output.release(exclusive_layer,"completed",rt::Ok);
+        if (fx_layer && fx_layer->finished())
+            fx.release(fx_layer,"completed",rt::Ok);
 
         // 7. 绝对延时锁定帧率
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
@@ -158,7 +199,7 @@ void HAL::ws2812_init(void)
     FastLED.clear();
 
     // 创建命令通信队列 (深度为8，防突发堆积)
-    layer_queue = xQueueCreate(8, sizeof(layer_cmd_t));
+    layer_queue = xQueueCreate(16, sizeof(layer_cmd_t));
     if (layer_queue == NULL)
         return;
 
@@ -198,9 +239,17 @@ void HAL::ws2812_stop(void)
         delete overlay_layer;
         overlay_layer = nullptr;
     }
+    delete exclusive_layer;
+    exclusive_layer = nullptr;
+    delete illumination_layer;
+    illumination_layer = nullptr;
+    delete mode_layer;
+    mode_layer = nullptr;
 
     if (layer_queue)
     {
+        layer_cmd_t pending;
+        while (xQueueReceive(layer_queue, &pending, 0) == pdTRUE) delete pending.anim_ptr;
         vQueueDelete(layer_queue);
         layer_queue = NULL;
     }
@@ -213,47 +262,22 @@ void HAL::ws2812_stop(void)
 
 // ----------------- 图层异步推送 API -----------------
 
-// 设置环境底色背景层
-void HAL::ws2812_set_background(AnimationBase *anim)
-{
-    if (layer_queue == NULL)
-    {
-        delete anim;
-        return;
-    }
-    layer_cmd_t cmd = {CMD_SET_BG, anim};
-    if (xQueueSend(layer_queue, &cmd, 0) != pdTRUE)
-    {
-        delete anim; // 队列满安全自毁
-    }
+static bool submit_layer(layer_cmd_type_t type, AnimationBase *anim, rt::Trace trace=rt::current()) {
+    layer_cmd_t cmd = {type,anim,trace};
+    if (layer_queue && xQueueSend(layer_queue,&cmd,0) == pdTRUE) return true;
+    rt::log("light","queue_failed",cmd.trace,rt::Error,type);
+    delete anim;
+    return false;
 }
-
-// 突发插播单次魔法特效应调用此接口
-void HAL::ws2812_start_fx(AnimationBase *anim)
-{
-    if (layer_queue == NULL)
-    {
-        delete anim;
-        return;
-    }
-    layer_cmd_t cmd = {CMD_START_FX, anim};
-    if (xQueueSend(layer_queue, &cmd, 0) != pdTRUE)
-    {
-        delete anim;
-    }
-}
-
-// 设置不可被覆盖的手势状态顶层
-void HAL::ws2812_set_overlay(AnimationBase *anim)
-{
-    if (layer_queue == NULL)
-    {
-        delete anim;
-        return;
-    }
-    layer_cmd_t cmd = {CMD_SET_OVERLAY, anim};
-    if (xQueueSend(layer_queue, &cmd, 0) != pdTRUE)
-    {
-        delete anim;
-    }
+bool HAL::ws2812_set_background(AnimationBase *a) { return submit_layer(CMD_SET_BG,a); }
+bool HAL::ws2812_start_fx(AnimationBase *a) { return submit_layer(CMD_START_FX,a); }
+bool HAL::ws2812_set_overlay(AnimationBase *a) { return submit_layer(CMD_SET_OVERLAY,a); }
+bool HAL::ws2812_start_exclusive(AnimationBase *a) { return submit_layer(CMD_SET_EXCLUSIVE,a); }
+bool HAL::ws2812_set_illumination(AnimationBase *a) { return submit_layer(CMD_SET_ILLUMINATION,a); }
+bool HAL::ws2812_set_mode_indicator(AnimationBase *a) { return submit_layer(CMD_SET_MODE,a); }
+bool HAL::ws2812_button_fx(AnimationBase *a) {
+    rt::Trace t;
+    t.source="button";
+    t.light="button_feedback";
+    return submit_layer(CMD_START_FX,a,t);
 }

@@ -61,6 +61,9 @@ public:
     void init() override
     {
         AnimationBase::init(); // 调用基类初始化
+        // The replaced overlay is destroyed before this new one is initialized.
+        // Restore the binding here so its destructor cannot clear our state.
+        if (_appStateBind != nullptr) *_appStateBind = true;
         enterStableState();    // 动画刚开始时，首先进入稳定期
     }
 

@@ -33,7 +33,12 @@ namespace HAL
     void ws2812_stop(void);
 
     // 基于现代图层架构的异步注入接口
-    void ws2812_set_background(AnimationBase *anim);
-    void ws2812_start_fx(AnimationBase *anim);
-    void ws2812_set_overlay(AnimationBase *anim);
+    bool ws2812_set_background(AnimationBase *anim);
+    bool ws2812_button_fx(AnimationBase *anim);
+    bool ws2812_start_fx(AnimationBase *anim);
+    bool ws2812_set_overlay(AnimationBase *anim);
+    // Exclusive full-strip content (POV); underlying status layers survive.
+    bool ws2812_start_exclusive(AnimationBase *anim);
+    bool ws2812_set_illumination(AnimationBase *anim);
+    bool ws2812_set_mode_indicator(AnimationBase *anim);
 }

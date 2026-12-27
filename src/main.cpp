@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 #include <Arduino.h>
 #include <WiFi.h>
 
@@ -14,6 +15,7 @@
 
 #include "APP/APP.h"
 #include "APP/GestureBinding.h"
+#include "Service/DeviceControl.h"
 #include "HAL/WS2812_Animation/AnimBootup.hpp"
 
 /*
@@ -53,6 +55,8 @@ void setup()
 
   // 系统服务初始化
   device_config_init();
+  device_control_init();
+  rt::init();
   EventBus::init();
   console_init();
   service_init();
@@ -69,6 +73,7 @@ void setup()
   bool imu_ok = HAL::ICM42670P_init();
   bool batt_ok = HAL::MAX17048_init();
   HAL::button_init();
+  rt::log("system","hardware",{},imu_ok && batt_ok ? rt::Ok : rt::Error,imu_ok,batt_ok);
 
   // 用户APP初始化
   APP_binding_init();
@@ -79,7 +84,7 @@ void setup()
   APP_init();
 
   // 启动手势推理、BLE
-  EventBus::publish(EVENT_IMU_SET_MUX, 2);
+  device_control_boot();
   EventBus::publish(EVENT_SYS_BLE);
 
   // 检查IMU和电池状态，如果初始化失败则重启

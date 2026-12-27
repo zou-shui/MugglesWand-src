@@ -56,6 +56,7 @@ bool APP_ble_volume_in_mode(void);
 
 /// @brief 手势映射入口：进入音量旋钮模式，无参数
 bool APP_ble_knob_execute(const char *parameter);
+void APP_ble_modes_cleanup();
 
 /**
  * @brief 音量旋钮处理函数（相对旋转累积模式）

@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 /*
     解析串口/网络终端输入的控制台命令。
     串口输入由 console_task 轮询收集，网络回调通过 console_submit() 投递，
@@ -11,6 +12,7 @@
 #include "DualPrint.h"
 #include "EventBus.h"
 #include "APP/GestureBinding.h"
+#include "Service/DeviceControl.h"
 #include "APP/APP_EspNow.h"
 #include "APP/APP_HomeAssistant.h"
 #include "APP/APP_POV.h" // pov 命令的图案清单由 APP 层输出
@@ -34,14 +36,14 @@ static void console_print_help()
 {
     DualSerial.println("================= Wand Console =================");
     DualSerial.println("help           - Show command list");
-    DualSerial.println("debug          - Enable debug mode (disable auto sleep)");
+    DualSerial.println("debug [on|off] - Save debug preference (on disables auto sleep)");
     DualSerial.println("info           - Show system information");
     DualSerial.println("reboot         - Restart device");
     DualSerial.println("sleep          - Enter deep sleep mode");
     DualSerial.println("shutdown       - Enter shutdown mode");
     DualSerial.println("ota            - Enter OTA mode");
-    DualSerial.println("ap             - Toggle AP service on/off");
-    DualSerial.println("wifi           - Toggle WiFi STA service on/off");
+    DualSerial.println("network ap     - Select hotspot (alias: ap)");
+    DualSerial.println("network sta    - Select home WiFi (alias: wifi)");
     DualSerial.println("espnow         - Toggle ESP-NOW service on/off");
     DualSerial.println("ble            - Toggle BLE service on/off");
     DualSerial.println("inference      - Switch IMU to inference mode (push data to gesture buffer)");
@@ -81,6 +83,8 @@ static void console_print_echo(const char *cmd)
     if (cmd == nullptr || *cmd == '\0')
         return;
 
+    const char *args = nullptr;
+    if (match_command_name(cmd,"config",&args) || match_command_name(cmd,"map",&args)) return;
     const char *end = cmd + strlen(cmd);
     while (end > cmd && isspace((unsigned char)end[-1]))
         --end;
@@ -103,6 +107,7 @@ static void console_parse(char *cmd)
     const char *map_arguments = nullptr;
     if (match_command_name(cmd, "map", &map_arguments))
     {
+        rt::log("console","map");
         APP_binding_console(map_arguments);
         return;
     }
@@ -110,6 +115,7 @@ static void console_parse(char *cmd)
     const char *config_arguments = nullptr;
     if (match_command_name(cmd, "config", &config_arguments))
     {
+        rt::log("console","config");
         device_config_console(config_arguments);
         return;
     }
@@ -126,6 +132,9 @@ static void console_parse(char *cmd)
     if (token == NULL)
         return;
 
+    // Log the whitelisted verb only. Polls and free text stay out of history.
+    for (const char *name : {"debug","reboot","sleep","shutdown","ota","network","ap","wifi","espnow","ble","inference","imu","stop","gesture","pov"})
+        if (!strcmp(token,name)) { rt::log("console",name); break; }
     if (!strcmp(token, "debug"))
     {
         // 非正式调试子命令：debug crash 打印上次 panic 的 core dump 报告。
@@ -133,8 +142,13 @@ static void console_parse(char *cmd)
         char *sub_command = strtok(NULL, " \r\n");
         if (sub_command != NULL && !strcmp(sub_command, "crash"))
             crash_report_print();
-        else
-            EventBus::publish(EVENT_SYS_DEBUG);
+        else if (!sub_command || !strcmp(sub_command, "on") || !strcmp(sub_command, "off")) {
+            const char *error = nullptr;
+            if (!device_control_set_settings(device_control_recognition_enabled(),
+                    !sub_command || !strcmp(sub_command, "on"), UINT32_MAX, error))
+                DualSerial.printf("[Control] %s\n", error);
+            else EventBus::publish(EVENT_SYS_DEBUG);
+        } else DualSerial.println("Usage: debug [on|off]");
     }
     else if (!strcmp(token, "info"))
     {
@@ -157,13 +171,14 @@ static void console_parse(char *cmd)
     {
         EventBus::publish(EVENT_SYS_OTA);
     }
-    else if (!strcmp(token, "ap"))
+    else if (!strcmp(token, "network") || !strcmp(token, "ap") || !strcmp(token, "wifi"))
     {
-        EventBus::publish(EVENT_SYS_AP);
-    }
-    else if (!strcmp(token, "wifi"))
-    {
-        EventBus::publish(EVENT_SYS_WIFI);
+        const bool legacy = strcmp(token, "network") != 0;
+        const char *mode = legacy ? token : strtok(nullptr, " \r\n");
+        if (!mode || strtok(nullptr, " \r\n")) DualSerial.println("Usage: network ap|sta");
+        else if (!strcmp(mode, "ap")) EventBus::publish(EVENT_SYS_AP);
+        else if (!strcmp(mode, legacy ? "wifi" : "sta")) EventBus::publish(EVENT_SYS_WIFI);
+        else DualSerial.println("Usage: network ap|sta");
     }
     else if (!strcmp(token, "espnow"))
     {
@@ -179,15 +194,18 @@ static void console_parse(char *cmd)
 
     else if (!strcmp(token, "inference"))
     {
-        EventBus::publish(EVENT_IMU_SET_MUX, 2);
+        const char *error = nullptr;
+        if (device_control_set_settings(true, device_control_debug_enabled(), UINT32_MAX, error))
+            device_control_resume(error);
+        if (error) DualSerial.printf("[Control] %s\n", error);
     }
     else if (!strcmp(token, "imu"))
     {
-        EventBus::publish(EVENT_IMU_SET_MUX, 1);
+        device_control_legacy_mode(1);
     }
     else if (!strcmp(token, "stop"))
     {
-        EventBus::publish(EVENT_IMU_RESET_MUX);
+        device_control_abort("console_stop");
     }
 
     else if (!strcmp(token, "gesture"))
@@ -195,8 +213,21 @@ static void console_parse(char *cmd)
         token = strtok(NULL, " \r\n"); // 第二个单词是参数1
         if (token != NULL)
         {
-            arg1 = atoi(token);
-            EventBus::publish(EVENT_GESTURE_DETECTED, arg1);
+            char *end = nullptr;
+            long number = strtol(token,&end,10);
+            if (*end || number < 0 || number > 12) {
+                rt::log("console","invalid_gesture",{},rt::Warn);
+                DualSerial.println("Error: gesture ID must be 0..12");
+                return;
+            }
+            arg1 = number;
+            if (!device_control_manual_test_allowed()) {
+                DualSerial.println("[Control] Function test unavailable during capture, pause or transition");
+                return;
+            }
+            if (arg1<0 || arg1>=13 || !EventBus::publish(EVENT_GESTURE_DETECTED, arg1)) {
+                rt::log("console","blocked",{},rt::Warn); return;
+            }
             DualSerial.printf("Gesture %d triggered\n", arg1);
         }
         else

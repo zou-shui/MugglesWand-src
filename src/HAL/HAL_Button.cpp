@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 /*
     按键事件处理和长按关机实现
 */
@@ -39,7 +40,7 @@ static void button_task(void *param)
                 // 即长按到灯带完全点亮时，正好与长按关机触发时刻重合。
                 pressStart = millis();
                 s_button_pressed = true;
-                HAL::ws2812_start_fx(new AnimTap(s_button_pressed, CRGB::White,
+                HAL::ws2812_button_fx(new AnimTap(s_button_pressed, CRGB::White,
                                                  0, WS2812_LED_COUNT, TURN_OFF_TIME));
             }
 
@@ -61,6 +62,7 @@ static void button_task(void *param)
                 {
                     vTaskDelay(pdMS_TO_TICKS(20));
                 }
+                { rt::Trace t; t.source="button"; rt::log("button","long_press",t); }
                 EventBus::publish(EVENT_SYS_SHUTDOWN); // 发送关机命令
             }
         }
@@ -91,22 +93,25 @@ static void button_task(void *param)
             {
             case 1:
                 DualSerial.println("[Button] 1 short press action");
-                HAL::ws2812_start_fx(new AnimCombo(1)); // 仅点亮 1-3（绿色）
+                HAL::ws2812_button_fx(new AnimCombo(1)); // 仅点亮 1-3（绿色）
+                { rt::Trace t; t.source="button"; rt::log("button","single",t); }
                 EventBus::publish(EVENT_BTN_SHORT_PRESS, 1);
                 break;
             case 2:
                 DualSerial.println("[Button] 2 short press action");
-                HAL::ws2812_start_fx(new AnimCombo(2));      // 点亮 1-3（绿）+ 4-6（黄）
+                HAL::ws2812_button_fx(new AnimCombo(2));      // 点亮 1-3（绿）+ 4-6（黄）
+                { rt::Trace t; t.source="button"; rt::log("button","double",t); }
                 EventBus::publish(EVENT_BTN_SHORT_PRESS, 2); // 硬编码：切换 AP
                 break;
             case 3:
                 DualSerial.println("[Button] 3 short press action");
-                HAL::ws2812_start_fx(new AnimCombo(3)); // 点亮 1-3（绿）+ 4-6（黄）+ 7-9（红）
+                HAL::ws2812_button_fx(new AnimCombo(3)); // 点亮 1-3（绿）+ 4-6（黄）+ 7-9（红）
+                { rt::Trace t; t.source="button"; rt::log("button","triple",t); }
                 EventBus::publish(EVENT_BTN_SHORT_PRESS, 3);
                 break;
             default:
                 DualSerial.println("[Button] 4 or more short presses, ignore");
-                HAL::ws2812_start_fx(new AnimCombo(pressCount > 15 ? 15 : pressCount));
+                HAL::ws2812_button_fx(new AnimCombo(pressCount > 15 ? 15 : pressCount));
                 // 第 4 段起回退到白色（_fallbackColor）
                 break;
             }

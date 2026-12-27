@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 /*
     ICM42670P六轴传感器功能实现
 */
@@ -5,6 +6,10 @@
 #include "HAL_ICM42670P.h"
 #include "Config.h"
 #include "Model/gesture_buffer.h"
+#include "Model/gesture_inference.h"
+#include "Service/DeviceControl.h"
+#include "Service/ImuStream.h"
+#include <esp_timer.h>
 #include <math.h>
 #include "Service/AP.h"
 #include "Service/EventBus.h"
@@ -12,7 +17,8 @@
 
 // 创建 ICM42670 实例（LSB 地址 = 0）
 ICM42670 IMU(Wire, 0, 400000);
-int8_t imu_data_mux = -1; // 1=实时输出, 2=推理缓冲区, 3=角速度(鼠标), 4=修正角度(音量), 5=线性加速度(POV), -1=IMU未启动
+int8_t imu_data_mux = -1; // 1=旧文本, 2=推理, 3=鼠标, 4=音量, 5=POV, 6=独立采集流, -1=睡眠
+static ImuSampleClock sample_clock;
 TaskHandle_t icm42670p_task_handle = NULL;
 QueueHandle_t icm42670p_queue = NULL;
 SemaphoreHandle_t imu_sem = NULL;
@@ -30,6 +36,7 @@ typedef enum
 } GestureState;
 
 static int8_t current_sta = -1; // 当前状态机状态
+static int8_t last_sta = -2, last_mux = -2;
 
 // 阈值定义
 #define THRESHOLD_STILL 0.5f     // 静止状态的“0附近”阈值
@@ -365,6 +372,10 @@ static void resetAttitude()
 
 void event_cb(inv_imu_sensor_event_t *evt)
 {
+    GestureV2::Frame frame = sample_clock.sample(evt->timestamp_fsync);
+    if ((frame.flags & (ImuSampleClock::CLOCK_GAP | ImuSampleClock::SENSOR_ERROR)) &&
+        (imu_data_mux == 6 || (imu_data_mux == 2 && gesture_model_preprocess_version() >= 2)))
+        resetAttitude();
     ICM42670::IMU_PhysicalData_t Data;
     IMU.convertToPhysical(evt, Data);
 
@@ -381,6 +392,14 @@ void event_cb(inv_imu_sensor_event_t *evt)
         float gx_raw = Data.Gx;
         float gy_raw = Data.Gy;
         float gz_raw = Data.Gz;
+
+        if (!isfinite(ax) || !isfinite(ay) || !isfinite(az) ||
+            !isfinite(gx_raw) || !isfinite(gy_raw) || !isfinite(gz_raw) ||
+            ax * ax + ay * ay + az * az < 0.000001f)
+        {
+            sample_clock.invalidate(ImuSampleClock::SENSOR_ERROR);
+            return;
+        }
 
         // 用于四元数更新的临时变量
         float gx = gx_raw;
@@ -456,13 +475,44 @@ void event_cb(inv_imu_sensor_event_t *evt)
             valid_gz = -gx_raw * sin_t + gz_raw * cos_t;
         }
 
-        current_sta = detect_valid_gesture(valid_gx, valid_gz); // 实时判断前100个点是否为有效数据
+        frame.gx = valid_gx;
+        frame.gz = valid_gz;
+        if (imu_align_pending)
+            frame.flags |= ImuSampleClock::NOT_ALIGNED;
+        static uint32_t faults = 0;
+        if (faults != frame.flags) {
+            faults = frame.flags;
+            rt::log("imu",faults ? "sample_error" : "recovered",{},faults ? rt::Error : rt::Ok,faults);
+        }
+        if (imu_data_mux != 2 || last_mux != 2 || last_sta < 2 || last_sta == 4)
+            rt::segment_id().store(0);
+        const bool inference_v2 = imu_data_mux == 2 && gesture_model_preprocess_version() == 2;
+        const bool inference_v3 = imu_data_mux == 2 && gesture_model_preprocess_version() == 3;
+        if (inference_v3)
+        {
+            gesture_inference_feed_v3(frame);
+            current_sta = gesture_inference_v3_state();
+        }
+        else if (inference_v2)
+        {
+            // One producer owns the v2 segmenter. Its phase also drives power
+            // management; the legacy 2 rad/s gate must not define v2 idle.
+            gesture_inference_feed_v2(frame);
+            current_sta = gesture_inference_v2_state();
+        }
+        else if (imu_data_mux == 6)
+            current_sta = frame.flags ? 0 : (fmaxf(fabsf(valid_gx), fabsf(valid_gz)) <= 0.35f ? 1 : 2);
+        else
+            current_sta = detect_valid_gesture(valid_gx, valid_gz);
 
-        static int8_t last_sta = -1; // 记录上一次的状态
-        static int8_t last_mux = -1; // 记录上一次的 mux 模式
         // 只有当状态或模式发生改变时，才发布事件
         if (current_sta != last_sta || imu_data_mux != last_mux)
         {
+            if (imu_data_mux==2) {
+                if (current_sta >= 2 && !rt::segment_id().load()) rt::segment_id().store(rt::next_id());
+                const bool incomplete = current_sta <= 1 && (last_sta==2 || last_sta==3);
+                rt::log("segment",incomplete ? "incomplete" : "phase",rt::segment_trace(),incomplete ? rt::Warn : rt::Info,current_sta,last_sta);
+            }
             last_sta = current_sta;
             last_mux = imu_data_mux;
 
@@ -477,7 +527,8 @@ void event_cb(inv_imu_sensor_event_t *evt)
             break;
         case 2:
             // 压入神经网络推理缓冲区
-            addSample(valid_gx, valid_gz, current_sta >= 4 ? 1 : 0);
+            if (!inference_v2 && !inference_v3)
+                addSample(valid_gx, valid_gz, current_sta >= 4 ? 1 : 0, rt::segment_id().load());
             break;
         case 3:
             // 模拟鼠标模式：通过 EventBus 将 valid_gx/valid_gz 发送给 APP 层
@@ -491,8 +542,13 @@ void event_cb(inv_imu_sensor_event_t *evt)
             // POV 光绘模式：发送剔除重力后的 X-Z 平面线性加速度 (单位 g)。
             EventBus::publish(EVENT_IMU_DATA_UPDATED, ax_raw - vx, az_raw - vz);
             break;
+        case 6:
+            imu_stream_publish(frame);
+            break;
         }
     }
+    else
+        sample_clock.invalidate(ImuSampleClock::SENSOR_ERROR);
 }
 
 void IRAM_ATTR imuDataReady(void)
@@ -518,7 +574,9 @@ static void icm42670p_task(void *pvParameters)
         {
             if (xSemaphoreTake(imu_sem, 0) == pdTRUE)
             {
-                IMU.getDataFromFifo(event_cb);
+                sample_clock.batch(static_cast<uint64_t>(esp_timer_get_time()));
+                if (IMU.getDataFromFifo(event_cb) < 0)
+                    sample_clock.invalidate(ImuSampleClock::SENSOR_ERROR);
             }
         }
         else if (activated_member == icm42670p_queue)
@@ -528,10 +586,19 @@ static void icm42670p_task(void *pvParameters)
                 switch (event.id)
                 {
                 case EVENT_IMU_SET_MUX:
+                    if (!event.param2.i32) {
+                        device_control_legacy_mode(event.param1.i32);
+                        break;
+                    }
+                    if (!device_control_transition_current(event.param1.i32, static_cast<uint32_t>(event.param2.i32))) break;
                     HAL::ICM42670P_start(event.param1.i32);
+                    device_control_mode_applied(event.param1.i32, static_cast<uint32_t>(event.param2.i32), imu_data_mux == event.param1.i32);
                     break;
                 case EVENT_IMU_RESET_MUX:
+                    if (!event.param2.i32) { device_control_abort("external_stop"); break; }
+                    if (!device_control_transition_current(-1, static_cast<uint32_t>(event.param2.i32))) break;
                     HAL::ICM42670P_stop();
+                    device_control_mode_applied(-1, static_cast<uint32_t>(event.param2.i32), true);
                     break;
                 case EVENT_IMU_SET_WOM:
                     IMU.startWakeOnMotion(100);
@@ -544,35 +611,52 @@ static void icm42670p_task(void *pvParameters)
 
 void HAL::ICM42670P_stop()
 {
+    gesture_inference_set_enabled(false);
     if (!icm42670p_task_handle)
+    {
+        imu_stream_on_mode_changed(-1);
         return;
+    }
+    gesture_inference_reset_v2();
+    gesture_inference_reset_v3();
+    sample_clock.reset();
     imu_data_mux = -1; // 标记为未启动状态
     current_sta = -1;  // 重置状态机状态
+    last_sta = last_mux = -2;
     IMU.enterSleepMode();
+    imu_stream_on_mode_changed(-1);
     DualSerial.println("[IMU] Stopped and entered sleep mode");
 }
 
 void HAL::ICM42670P_start(int8_t data_mux)
 {
-    if (data_mux != 1 && data_mux != 2 && data_mux != 3 && data_mux != 4 && data_mux != 5)
+    if (data_mux != 1 && data_mux != 2 && data_mux != 3 && data_mux != 4 && data_mux != 5 && data_mux != 6)
     {
         DualSerial.printf("[IMU] invalid parameter %d", data_mux);
         return; // 无效参数，拒绝启动
     }
 
-    if (imu_data_mux == data_mux)
+    if (imu_data_mux == data_mux && data_mux != 6)
     {
         DualSerial.printf("[IMU] Already in mode %d \n", data_mux);
         return; // 已经在期望的模式下，无需重复启动
     }
 
+    gesture_inference_set_enabled(false);
+    gesture_inference_reset_v2();
+    gesture_inference_reset_v3();
+    sample_clock.reset();
     if (imu_data_mux == -1)
     {
         // 之前未启动，直接设置模式并启动IMU
         imu_data_mux = data_mux;
         // 初始化算法变量，并等待第一个静止窗口做加速度计初始对齐
         resetAttitude();
-        IMU.enableDataFromFifoInterrupt(PIN_IMU_INT, imuDataReady);
+        if (IMU.enableDataFromFifoInterrupt(PIN_IMU_INT, imuDataReady) != 0)
+        {
+            HAL::ICM42670P_stop();
+            return;
+        }
         DualSerial.printf("[IMU] Started in mode %d\n", data_mux);
     }
     else
@@ -581,6 +665,18 @@ void HAL::ICM42670P_start(int8_t data_mux)
         imu_data_mux = data_mux;
         DualSerial.printf("[IMU] Switched to mode %d\n", data_mux);
     }
+    if (data_mux == 6 || (data_mux == 2 && gesture_model_preprocess_version() >= 2))
+    {
+        resetAttitude();
+        if (IMU.configureSampleTimestamp() != 0 || IMU.resetDataFifo() != 0)
+        {
+            HAL::ICM42670P_stop();
+            return;
+        }
+    }
+    // Started is acknowledged only after the IMU task configured the sensor.
+    if (!imu_stream_on_mode_changed(data_mux))
+        HAL::ICM42670P_stop();
 }
 
 bool HAL::ICM42670P_init()

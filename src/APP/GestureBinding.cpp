@@ -1,818 +1,375 @@
 #include "GestureBinding.h"
-
+#include "Service/RuntimeLog.h"
+#include "EffectCatalog.h"
 #include "APP_BLE_HID.h"
 #include "APP_EspNow.h"
 #include "APP_HomeAssistant.h"
-#include "APP_Lumos.h"
 #include "APP_POV.h"
 #include "Model/gesture_inference.h"
+#include "Service/DeviceControl.h"
 #include "Service/DualPrint.h"
 #include "Service/EventBus.h"
-
 #include <Arduino.h>
+#include <ArduinoJson.h>
 #include <Preferences.h>
+#include <atomic>
 #include <ctype.h>
 #include <new>
 #include <string.h>
-
-namespace
-{
-
-    using BindingValidator = bool (*)(const char *parameter);
-    using BindingExecutor = bool (*)(const char *parameter);
-
-    struct AppHandler
-    {
-        const char *name;
-        BindingValidator validate;
-        BindingExecutor execute;
-        bool blank_parameter_only;
-    };
-
-    // Heap-backed fixed-count buffer used by loading and command snapshots.
-    // The logical gesture count comes from the inference module at runtime.
-    class BindingBuffer
-    {
-    public:
-        explicit BindingBuffer(size_t count)
-            : data_(new (std::nothrow) GestureBinding[count]()), count_(count)
-        {
-        }
-
-        ~BindingBuffer()
-        {
-            delete[] data_;
-        }
-
-        BindingBuffer(const BindingBuffer &) = delete;
-        BindingBuffer &operator=(const BindingBuffer &) = delete;
-
-        GestureBinding *data() { return data_; }
-        const GestureBinding *data() const { return data_; }
-        size_t count() const { return count_; }
-        explicit operator bool() const { return data_ != nullptr; }
-
-    private:
-        GestureBinding *data_;
-        size_t count_;
-    };
-
-    constexpr char kNvsNamespace[] = "wand_map";
-    constexpr char kNvsKey[] = "table";
-    constexpr uint8_t kRecordMagic[4] = {'M', 'W', 'G', '1'};
-    constexpr uint16_t kRecordVersion = 1;
-    constexpr size_t kRecordHeaderSize = 12;
-    constexpr size_t kRecordEntrySize =
-        GESTURE_APP_NAME_SIZE + GESTURE_PARAMETER_SIZE;
-    constexpr size_t kRecordCrcSize = sizeof(uint32_t);
-
-    GestureBinding *s_bindings = nullptr;
-    size_t s_binding_count = 0;
-    SemaphoreHandle_t s_binding_mutex = nullptr;
-    SemaphoreHandle_t s_update_mutex = nullptr;
-
-    void copy_text(char *destination, size_t capacity, const char *source)
-    {
-        if (destination == nullptr || capacity == 0)
-            return;
-        if (source == nullptr)
-            source = "";
-
-        size_t length = 0;
-        while (source[length] != '\0' && length + 1 < capacity)
-            ++length;
-
-        memcpy(destination, source, length);
-        destination[length] = '\0';
-    }
-
-    void copy_binding(GestureBinding &destination, const GestureBinding &source)
-    {
-        memset(&destination, 0, sizeof(destination));
-        copy_text(destination.app, sizeof(destination.app), source.app);
-        copy_text(destination.parameter, sizeof(destination.parameter),
-                  source.parameter);
-    }
-
-    bool is_blank(const char *text)
-    {
-        if (text == nullptr)
-            return true;
-        while (*text != '\0')
-        {
-            if (!isspace((unsigned char)*text))
-                return false;
-            ++text;
-        }
-        return true;
-    }
-
-    bool validate_blank(const char *parameter)
-    {
-        return is_blank(parameter);
-    }
-
-    void set_default_binding(GestureBinding *bindings, size_t count,
-                             size_t index, const char *app,
-                             const char *parameter = "")
-    {
-        if (bindings == nullptr || index >= count)
-            return;
-
-        copy_text(bindings[index].app, sizeof(bindings[index].app), app);
-        copy_text(bindings[index].parameter,
-                  sizeof(bindings[index].parameter), parameter);
-    }
-
-    void load_defaults(GestureBinding *bindings, size_t count)
-    {
-        if (bindings == nullptr)
-            return;
-
-        memset(bindings, 0, sizeof(GestureBinding) * count);
-        set_default_binding(bindings, count, 0, "ha", "hello_homeassistant");
-        set_default_binding(bindings, count, 1, "espnow", "0x02");
-        set_default_binding(bindings, count, 2, "espnow", "0x03");
-        set_default_binding(bindings, count, 3, "ble_keyboard", "up");
-        set_default_binding(bindings, count, 4, "ble_keyboard", "down");
-        set_default_binding(bindings, count, 5, "ble_keyboard", "[win+ctrl+left]");
-        set_default_binding(bindings, count, 6, "ble_keyboard", "[win+ctrl+right]");
-        set_default_binding(bindings, count, 7, "ble_mouse");
-        set_default_binding(bindings, count, 8, "lumos");
-        set_default_binding(bindings, count, 9, "ble_knob");
-        set_default_binding(bindings, count, 10, "ble_keyboard", "[win+x](,200),[alt+u],[alt+s]");
-        set_default_binding(bindings, count, 11, "ble_keyboard", "playpause");
-        set_default_binding(bindings, count, 12, "pov");
-    }
-
-    const AppHandler kAppHandlers[] = {
-        {"espnow", APP_espnow_validate, APP_espnow_execute, false},
-        {"lumos", validate_blank, APP_Lumos_execute, true},
-        {"pov", validate_blank, APP_POV_execute, true},
-        {"ble_keyboard", APP_ble_keyboard_validate, APP_ble_keyboard_execute, false},
-        {"ble_mouse", validate_blank, APP_ble_mouse_execute, true},
-        {"ble_knob", validate_blank, APP_ble_knob_execute, true},
-        {"ha", APP_HomeAssistant_validate, APP_HomeAssistant_execute, false},
-    };
-
-    const AppHandler *find_app_handler(const char *app)
-    {
-        if (app == nullptr)
-            return nullptr;
-
-        for (const AppHandler &handler : kAppHandlers)
-        {
-            if (strcmp(handler.name, app) == 0)
-                return &handler;
-        }
-        return nullptr;
-    }
-
-    void put_u16(uint8_t *destination, uint16_t value)
-    {
-        destination[0] = (uint8_t)(value & 0xFF);
-        destination[1] = (uint8_t)((value >> 8) & 0xFF);
-    }
-
-    uint16_t get_u16(const uint8_t *source)
-    {
-        return (uint16_t)source[0] | ((uint16_t)source[1] << 8);
-    }
-
-    void put_u32(uint8_t *destination, uint32_t value)
-    {
-        destination[0] = (uint8_t)(value & 0xFF);
-        destination[1] = (uint8_t)((value >> 8) & 0xFF);
-        destination[2] = (uint8_t)((value >> 16) & 0xFF);
-        destination[3] = (uint8_t)((value >> 24) & 0xFF);
-    }
-
-    uint32_t get_u32(const uint8_t *source)
-    {
-        return (uint32_t)source[0] |
-               ((uint32_t)source[1] << 8) |
-               ((uint32_t)source[2] << 16) |
-               ((uint32_t)source[3] << 24);
-    }
-
-    uint32_t crc32(const uint8_t *data, size_t length)
-    {
-        uint32_t crc = 0xFFFFFFFFu;
-        for (size_t i = 0; i < length; ++i)
-        {
-            crc ^= data[i];
-            for (uint8_t bit = 0; bit < 8; ++bit)
-            {
-                uint32_t mask = 0u - (crc & 1u);
-                crc = (crc >> 1) ^ (0xEDB88320u & mask);
-            }
-        }
-        return ~crc;
-    }
-
-    size_t record_size(size_t count)
-    {
-        return kRecordHeaderSize + count * kRecordEntrySize + kRecordCrcSize;
-    }
-
-    void encode_record(const GestureBinding *bindings, size_t count,
-                       uint8_t *record)
-    {
-        size_t length = record_size(count);
-        memset(record, 0, length);
-        memcpy(record, kRecordMagic, sizeof(kRecordMagic));
-        put_u16(record + 4, kRecordVersion);
-        put_u16(record + 6, (uint16_t)count);
-        record[8] = (uint8_t)GESTURE_APP_NAME_SIZE;
-        record[9] = (uint8_t)GESTURE_PARAMETER_SIZE;
-
-        uint8_t *entry = record + kRecordHeaderSize;
-        for (size_t i = 0; i < count; ++i)
-        {
-            memcpy(entry, bindings[i].app, GESTURE_APP_NAME_SIZE);
-            entry += GESTURE_APP_NAME_SIZE;
-            memcpy(entry, bindings[i].parameter, GESTURE_PARAMETER_SIZE);
-            entry += GESTURE_PARAMETER_SIZE;
-        }
-
-        uint32_t checksum = crc32(record, length - kRecordCrcSize);
-        put_u32(record + length - kRecordCrcSize, checksum);
-    }
-
-    enum class LoadResult
-    {
-        Valid,
-        Missing,
-        Invalid,
-        IoError,
-    };
-
-    LoadResult decode_record(const uint8_t *record, size_t length, size_t count,
-                             GestureBinding *bindings)
-    {
-        if (count == 0 || length != record_size(count))
-            return LoadResult::Invalid;
-        if (memcmp(record, kRecordMagic, sizeof(kRecordMagic)) != 0)
-            return LoadResult::Invalid;
-        if (get_u16(record + 4) != kRecordVersion ||
-            get_u16(record + 6) != count ||
-            record[8] != GESTURE_APP_NAME_SIZE ||
-            record[9] != GESTURE_PARAMETER_SIZE)
-        {
-            return LoadResult::Invalid;
-        }
-
-        uint32_t expected_crc = get_u32(record + length - kRecordCrcSize);
-        if (crc32(record, length - kRecordCrcSize) != expected_crc)
-            return LoadResult::Invalid;
-
-        memset(bindings, 0, sizeof(GestureBinding) * count);
-        const uint8_t *entry = record + kRecordHeaderSize;
-        for (size_t i = 0; i < count; ++i)
-        {
-            const char *app = (const char *)entry;
-            entry += GESTURE_APP_NAME_SIZE;
-            const char *parameter = (const char *)entry;
-            entry += GESTURE_PARAMETER_SIZE;
-
-            if (memchr(app, '\0', GESTURE_APP_NAME_SIZE) == nullptr ||
-                memchr(parameter, '\0', GESTURE_PARAMETER_SIZE) == nullptr)
-            {
-                return LoadResult::Invalid;
-            }
-
-            copy_text(bindings[i].app, sizeof(bindings[i].app), app);
-            copy_text(bindings[i].parameter, sizeof(bindings[i].parameter),
-                      parameter);
-        }
-        return LoadResult::Valid;
-    }
-
-    LoadResult load_from_nvs(GestureBinding *bindings, size_t count)
-    {
-        Preferences preferences;
-        if (!preferences.begin(kNvsNamespace, true))
-            return LoadResult::IoError;
-
-        size_t stored_length = preferences.getBytesLength(kNvsKey);
-        size_t expected_length = record_size(count);
-        if (stored_length == 0)
-        {
-            preferences.end();
-            return LoadResult::Missing;
-        }
-        if (stored_length != expected_length)
-        {
-            preferences.end();
-            return LoadResult::Invalid;
-        }
-
-        uint8_t *record = new (std::nothrow) uint8_t[expected_length]();
-        if (record == nullptr)
-        {
-            preferences.end();
-            return LoadResult::IoError;
-        }
-
-        size_t read_length = preferences.getBytes(
-            kNvsKey, record, expected_length);
-        preferences.end();
-
-        LoadResult result = read_length == expected_length
-                                ? decode_record(record, read_length, count, bindings)
-                                : LoadResult::IoError;
-        delete[] record;
-        return result;
-    }
-
-    bool save_to_nvs(const GestureBinding *bindings, size_t count)
-    {
-        size_t length = record_size(count);
-        uint8_t *record = new (std::nothrow) uint8_t[length]();
-        if (record == nullptr)
-            return false;
-
-        encode_record(bindings, count, record);
-
-        Preferences preferences;
-        if (!preferences.begin(kNvsNamespace, false))
-        {
-            delete[] record;
-            return false;
-        }
-
-        size_t written = preferences.putBytes(kNvsKey, record, length);
-        preferences.end();
-        delete[] record;
-        return written == length;
-    }
-
-    void snapshot_bindings(GestureBinding *destination)
-    {
-        if (s_binding_mutex != nullptr)
-            xSemaphoreTake(s_binding_mutex, portMAX_DELAY);
-        memcpy(destination, s_bindings, sizeof(GestureBinding) * s_binding_count);
-        if (s_binding_mutex != nullptr)
-            xSemaphoreGive(s_binding_mutex);
-    }
-
-    void replace_bindings(const GestureBinding *source)
-    {
-        if (s_binding_mutex != nullptr)
-            xSemaphoreTake(s_binding_mutex, portMAX_DELAY);
-        memcpy(s_bindings, source, sizeof(GestureBinding) * s_binding_count);
-        if (s_binding_mutex != nullptr)
-            xSemaphoreGive(s_binding_mutex);
-    }
-
-    void print_map_usage()
-    {
-        DualSerial.println("Gesture mapping:");
-        DualSerial.println("  map list");
-        DualSerial.println("  map bind <gesture> <app> [parameter]");
-        DualSerial.println("  map clear <gesture>");
-        DualSerial.println("  map reset");
-        DualSerial.println("apps: espnow, lumos, pov, ble_keyboard, ble_mouse, ble_knob, ha");
-    }
-
-    void print_map_list()
-    {
-        if (s_binding_count == 0 || s_bindings == nullptr)
-        {
-            DualSerial.println("Gesture mappings are unavailable");
-            return;
-        }
-
-        BindingBuffer bindings(s_binding_count);
-        if (!bindings)
-        {
-            DualSerial.println("Error: not enough memory to list gesture mappings");
-            return;
-        }
-        snapshot_bindings(bindings.data());
-
-        // 输出总数，Web 控制面板据此确定行数并判断列表是否接收完整
-        DualSerial.printf("Gesture bindings (%u):\n", (unsigned)bindings.count());
-        for (size_t i = 0; i < bindings.count(); ++i)
-        {
-            const GestureBinding &binding = bindings.data()[i];
-            if (binding.app[0] == '\0')
-            {
-                DualSerial.printf("  [%u] <unbound>\n", (unsigned)i);
-            }
-            else if (binding.parameter[0] == '\0')
-            {
-                DualSerial.printf("  [%u] %s\n", (unsigned)i, binding.app);
-            }
-            else
-            {
-                DualSerial.printf("  [%u] %s \"%s\"\n",
-                                  (unsigned)i, binding.app, binding.parameter);
-            }
-        }
-    }
-
-    bool remaining_is_blank(const char *text)
-    {
-        return is_blank(text);
-    }
-
-    bool consume_word(const char *&cursor, char *word, size_t capacity)
-    {
-        while (*cursor != '\0' && isspace((unsigned char)*cursor))
-            ++cursor;
-        if (*cursor == '\0')
-            return false;
-
-        const char *start = cursor;
-        while (*cursor != '\0' && !isspace((unsigned char)*cursor))
-            ++cursor;
-
-        size_t length = (size_t)(cursor - start);
-        if (length == 0 || length >= capacity)
-            return false;
-
-        memcpy(word, start, length);
-        word[length] = '\0';
-        return true;
-    }
-
-    bool parse_gesture_id(const char *text, size_t count, uint8_t &gesture)
-    {
-        if (text == nullptr || text[0] == '\0' || count == 0)
-            return false;
-
-        uint16_t value = 0;
-        for (const char *p = text; *p != '\0'; ++p)
-        {
-            if (!isdigit((unsigned char)*p))
-                return false;
-            value = (uint16_t)(value * 10 + (uint16_t)(*p - '0'));
-            if (value >= count)
-                return false;
-        }
-
-        gesture = (uint8_t)value;
-        return true;
-    }
-
-    bool commit_candidate(const GestureBinding *candidate)
-    {
-        if (!save_to_nvs(candidate, s_binding_count))
-        {
-            DualSerial.println("Error: failed to save gesture mapping");
-            return false;
-        }
-        replace_bindings(candidate);
-        EventBus::publish(EVENT_MAP_CHANGED);
-        return true;
-    }
-
-    bool bindings_are_available()
-    {
-        if (s_binding_count > 0 && s_bindings != nullptr)
-            return true;
-
-        DualSerial.println("Error: gesture mappings are unavailable");
-        return false;
-    }
-
-    void handle_map_bind(const char *cursor)
-    {
-        if (!bindings_are_available())
-            return;
-
-        char gesture_text[8] = {};
-        char app_text[GESTURE_APP_NAME_SIZE] = {};
-        uint8_t gesture = 0;
-
-        if (!consume_word(cursor, gesture_text, sizeof(gesture_text)) ||
-            !parse_gesture_id(gesture_text, s_binding_count, gesture))
-        {
-            DualSerial.printf("Error: gesture ID must be 0~%u\n",
-                              (unsigned)(s_binding_count - 1));
-            return;
-        }
-
-        if (!consume_word(cursor, app_text, sizeof(app_text)))
-        {
-            DualSerial.println("Error: map bind requires an app name");
-            print_map_usage();
-            return;
-        }
-
-        const AppHandler *handler = find_app_handler(app_text);
-        if (handler == nullptr)
-        {
-            DualSerial.printf("Error: unknown app '%s'\n", app_text);
-            print_map_usage();
-            return;
-        }
-
-        const char *payload = "";
-        if (*cursor != '\0')
-        {
-            if (!isspace((unsigned char)*cursor))
-            {
-                DualSerial.println("Error: invalid separator before parameter");
-                return;
-            }
-
-            // Consume exactly one command separator. Any additional leading space
-            // remains part of the parameter, which allows a leading space key.
-            ++cursor;
-            payload = cursor;
-        }
-
-        size_t payload_length = strlen(payload);
-        while (payload_length > 0 &&
-               (payload[payload_length - 1] == '\r' ||
-                payload[payload_length - 1] == '\n'))
-        {
-            --payload_length;
-        }
-
-        if (payload_length >= GESTURE_PARAMETER_SIZE)
-        {
-            DualSerial.printf("Error: parameter exceeds %u bytes\n",
-                              (unsigned)(GESTURE_PARAMETER_SIZE - 1));
-            return;
-        }
-
-        char parameter[GESTURE_PARAMETER_SIZE] = {};
-        memcpy(parameter, payload, payload_length);
-
-        if (handler->blank_parameter_only && is_blank(parameter))
-            parameter[0] = '\0';
-
-        if (!handler->validate(parameter))
-        {
-            DualSerial.printf("Error: invalid parameter for app '%s'\n",
-                              handler->name);
-            return;
-        }
-
-        BindingBuffer candidate(s_binding_count);
-        if (!candidate)
-        {
-            DualSerial.println("Error: not enough memory to update mapping");
-            return;
-        }
-
-        snapshot_bindings(candidate.data());
-        memset(&candidate.data()[gesture], 0,
-               sizeof(candidate.data()[gesture]));
-        copy_text(candidate.data()[gesture].app,
-                  sizeof(candidate.data()[gesture].app), handler->name);
-        copy_text(candidate.data()[gesture].parameter,
-                  sizeof(candidate.data()[gesture].parameter), parameter);
-
-        if (!commit_candidate(candidate.data()))
-            return;
-
-        if (parameter[0] == '\0')
-            DualSerial.printf("Saved: gesture %u -> %s\n", gesture, handler->name);
-        else
-            DualSerial.printf("Saved: gesture %u -> %s \"%s\"\n",
-                              gesture, handler->name, parameter);
-    }
-
-    void handle_map_clear(const char *cursor)
-    {
-        if (!bindings_are_available())
-            return;
-
-        char gesture_text[8] = {};
-        uint8_t gesture = 0;
-        if (!consume_word(cursor, gesture_text, sizeof(gesture_text)) ||
-            !parse_gesture_id(gesture_text, s_binding_count, gesture) ||
-            !remaining_is_blank(cursor))
-        {
-            DualSerial.println("Usage: map clear <gesture>");
-            return;
-        }
-
-        BindingBuffer candidate(s_binding_count);
-        if (!candidate)
-        {
-            DualSerial.println("Error: not enough memory to update mapping");
-            return;
-        }
-
-        snapshot_bindings(candidate.data());
-        memset(&candidate.data()[gesture], 0,
-               sizeof(candidate.data()[gesture]));
-
-        if (commit_candidate(candidate.data()))
-            DualSerial.printf("Cleared: gesture %u\n", gesture);
-    }
-
-    void handle_map_reset(const char *cursor)
-    {
-        if (!bindings_are_available())
-            return;
-
-        if (!remaining_is_blank(cursor))
-        {
-            DualSerial.println("Usage: map reset");
-            return;
-        }
-
-        BindingBuffer candidate(s_binding_count);
-        if (!candidate)
-        {
-            DualSerial.println("Error: not enough memory to update mapping");
-            return;
-        }
-
-        load_defaults(candidate.data(), candidate.count());
-        if (commit_candidate(candidate.data()))
-            DualSerial.println("Gesture mappings reset to defaults");
-    }
-
-} // namespace
-
-void APP_binding_init(void)
-{
-    int model_class_count = gesture_inference_num_classes();
-    if (model_class_count <= 0 || model_class_count > 255)
-    {
-        DualSerial.printf("[Map] Invalid model class count: %d\n",
-                          model_class_count);
-        return;
-    }
-    s_binding_count = (size_t)model_class_count;
-
-    s_bindings = new (std::nothrow) GestureBinding[s_binding_count]();
-    if (s_bindings == nullptr)
-    {
-        s_binding_count = 0;
-        DualSerial.println("[Map] Failed to allocate gesture mappings");
-        return;
-    }
-
-    if (s_binding_mutex == nullptr)
-        s_binding_mutex = xSemaphoreCreateMutex();
-    if (s_update_mutex == nullptr)
-        s_update_mutex = xSemaphoreCreateMutex();
-
-    BindingBuffer loaded(s_binding_count);
-    LoadResult result = loaded ? load_from_nvs(loaded.data(), s_binding_count)
-                               : LoadResult::IoError;
-
-    if (result == LoadResult::Valid)
-    {
-        replace_bindings(loaded.data());
-        DualSerial.printf("[Map] Loaded gesture mappings (%u classes)\n",
-                          (unsigned)s_binding_count);
-        return;
-    }
-
-    load_defaults(s_bindings, s_binding_count);
-
-    if (result == LoadResult::Missing)
-    {
-        if (save_to_nvs(s_bindings, s_binding_count))
-            DualSerial.printf("[Map] Initialized defaults (%u classes)\n",
-                              (unsigned)s_binding_count);
-        else
-            DualSerial.println("[Map] Warning: failed to save default mappings");
-    }
-    else
-    {
-        DualSerial.println("[Map] Warning: mapping record invalid, using defaults");
+#include <string>
+
+namespace {
+struct Handler { const char *name; bool (*validate)(const char *); bool (*execute)(const char *); };
+bool blank(const char *text) { if (!text) return true; for (; *text; ++text) if (!isspace((unsigned char)*text)) return false; return true; }
+const Handler handlers[] = {
+    {"espnow", APP_espnow_validate, APP_espnow_execute},
+    {"ble_keyboard", APP_ble_keyboard_validate, APP_ble_keyboard_execute},
+    {"ble_mouse", blank, APP_ble_mouse_execute},
+    {"ble_knob", blank, APP_ble_knob_execute},
+    {"ha", APP_HomeAssistant_validate, APP_HomeAssistant_execute}
+};
+const Handler *handler_for(const char *name) { for (const Handler &h : handlers) if (!strcmp(h.name, name)) return &h; return nullptr; }
+constexpr char kNamespace[] = "wand_map";
+constexpr char kNewKey[] = "table_v2";
+constexpr size_t kMaxJson = 16384;
+GestureBinding bindings[GESTURE_BINDING_COUNT]{};
+uint32_t revision = 0;
+SemaphoreHandle_t state_mutex = nullptr, update_mutex = nullptr;
+bool ready = false;
+const char *config_error = nullptr;
+std::atomic<TaskHandle_t> suppress_feedback_task{nullptr};
+uint32_t crc32(const uint8_t *data, size_t length);
+struct Lock { SemaphoreHandle_t mutex; explicit Lock(SemaphoreHandle_t m) : mutex(m) { if (mutex) xSemaphoreTake(mutex, portMAX_DELAY); } ~Lock() { if (mutex) xSemaphoreGive(mutex); } };
+struct Buffer { GestureBinding *items = new (std::nothrow) GestureBinding[GESTURE_BINDING_COUNT](); ~Buffer() { delete[] items; } };
+void copy_text(char *dest, size_t capacity, const char *source) { if (!source) source = ""; strncpy(dest, source, capacity - 1); dest[capacity - 1] = 0; }
+void defaults(GestureBinding *out) {
+    const char *apps[] = {"ha", "espnow", "espnow", "ble_keyboard", "ble_keyboard", "ble_keyboard", "ble_keyboard", "ble_mouse", "", "ble_knob", "ble_keyboard", "ble_keyboard", ""};
+    const char *parameters[] = {"hello_homeassistant", "0x02", "0x03", "up", "down", "[win+ctrl+left]", "[win+ctrl+right]", "", "", "", "[win+x](,200),[alt+u],[alt+s]", "playpause", ""};
+    for (size_t i = 0; i < GESTURE_BINDING_COUNT; ++i) {
+        out[i] = {}; out[i].enabled = true; copy_text(out[i].app, sizeof(out[i].app), apps[i]); copy_text(out[i].parameter, sizeof(out[i].parameter), parameters[i]);
+        LightKind kind = i == 0 ? LightKind::LegacyHa : i == 2 ? LightKind::LegacyBlink : i == 7 || i == 9 ? LightKind::None : i == 8 ? LightKind::IlluminationToggle : i == 12 ? LightKind::Pov : LightKind::LegacyFlow;
+        out[i].light = light_effect_defaults(kind);
     }
 }
-
-void APP_binding_execute(int32_t gesture)
-{
-    if (gesture < 0 || (size_t)gesture >= s_binding_count ||
-        s_bindings == nullptr)
-    {
-        DualSerial.printf("[Map] Ignoring gesture %ld\n", (long)gesture);
-        return;
+bool valid_binding(const GestureBinding &b, const char *&error, bool require_asset = true) {
+    const Handler *handler = b.app[0] ? handler_for(b.app) : nullptr;
+    if (b.app[0] ? (!handler || !handler->validate(b.parameter)) : b.parameter[0] != 0) { error = "invalid_function"; return false; }
+    if (!light_effect_valid(b.light)) { error = "invalid_light"; return false; }
+    if (b.light.kind == LightKind::Pov) {
+        if (require_asset && !APP_POV_asset_exists(b.light.asset_id)) { error = "unknown_pov_asset"; return false; }
+        if (!strcmp(b.app, "ble_mouse") || !strcmp(b.app, "ble_knob")) { error = "incompatible_pov_function"; return false; }
     }
-
-    GestureBinding binding;
-    if (s_binding_mutex != nullptr)
-        xSemaphoreTake(s_binding_mutex, portMAX_DELAY);
-    copy_binding(binding, s_bindings[gesture]);
-    if (s_binding_mutex != nullptr)
-        xSemaphoreGive(s_binding_mutex);
-
-    if (binding.app[0] == '\0')
-    {
-        DualSerial.printf("[Map] Gesture %ld is unbound\n", (long)gesture);
-        return;
-    }
-
-    const AppHandler *handler = find_app_handler(binding.app);
-    if (handler == nullptr)
-    {
-        DualSerial.printf("[Map] App '%s' is not supported by this firmware\n",
-                          binding.app);
-        return;
-    }
-
-    if (!handler->validate(binding.parameter))
-    {
-        DualSerial.printf("[Map] Stored binding for gesture %ld is invalid\n",
-                          (long)gesture);
-        return;
-    }
-
-    handler->execute(binding.parameter);
-}
-
-size_t APP_binding_count(void)
-{
-    return s_binding_count;
-}
-
-bool APP_binding_get(size_t index, GestureBinding *out)
-{
-    if (out == nullptr || index >= s_binding_count || s_bindings == nullptr)
-        return false;
-
-    if (s_binding_mutex != nullptr)
-        xSemaphoreTake(s_binding_mutex, portMAX_DELAY);
-    copy_binding(*out, s_bindings[index]);
-    if (s_binding_mutex != nullptr)
-        xSemaphoreGive(s_binding_mutex);
     return true;
 }
-
-bool APP_binding_uses_app(const char *app)
-{
-    if (app == nullptr || app[0] == '\0' ||
-        s_binding_count == 0 || s_bindings == nullptr)
-    {
-        return false;
+void write_document(JsonDocument &doc, const GestureBinding *source, uint32_t rev) {
+    doc["schema_version"] = 2; doc["revision"] = rev;
+    JsonArray list = doc["bindings"].to<JsonArray>();
+    for (size_t i = 0; i < GESTURE_BINDING_COUNT; ++i) {
+        JsonObject item = list.add<JsonObject>(); item["id"] = i; item["enabled"] = source[i].enabled;
+        JsonObject function = item["function"].to<JsonObject>();
+        function["type"] = std::string(source[i].app[0] ? source[i].app : "none");
+        function["parameter"] = std::string(source[i].parameter);
+        APP_light_write(item["light"].to<JsonObject>(), source[i].light);
     }
-
-    bool found = false;
-    if (s_binding_mutex != nullptr)
-        xSemaphoreTake(s_binding_mutex, portMAX_DELAY);
-    for (size_t i = 0; i < s_binding_count; ++i)
-    {
-        if (strcmp(s_bindings[i].app, app) == 0)
-        {
-            found = true;
-            break;
-        }
-    }
-    if (s_binding_mutex != nullptr)
-        xSemaphoreGive(s_binding_mutex);
-    return found;
 }
-
-void APP_binding_console(const char *args)
-{
-    const char *cursor = args == nullptr ? "" : args;
-
-    char subcommand[16] = {};
-    if (!consume_word(cursor, subcommand, sizeof(subcommand)))
-    {
-        print_map_usage();
+bool parse_row(JsonObjectConst item, GestureBinding &row, const char *&error, bool require_asset) {
+    error = "invalid_binding";
+    if (!item["enabled"].is<bool>()) return false;
+    if (item.size() != 4 || !item["function"].is<JsonObjectConst>()) return false;
+    JsonObjectConst function = item["function"];
+    if (function.size() != 2 || !function["type"].is<const char *>() || !function["parameter"].is<const char *>()) return false;
+    const char *type = function["type"], *parameter = function["parameter"];
+    if (strlen(type) >= GESTURE_APP_NAME_SIZE || strlen(parameter) >= GESTURE_PARAMETER_SIZE) return false;
+    row = {}; row.enabled = item["enabled"];
+    copy_text(row.app, sizeof(row.app), !strcmp(type, "none") ? "" : type);
+    copy_text(row.parameter, sizeof(row.parameter), parameter);
+    if (!APP_light_parse(item["light"], row.light, error, require_asset) || !valid_binding(row, error, require_asset)) return false;
+    error = nullptr;
+    return true;
+}
+bool parse_entries(JsonVariantConst value, GestureBinding *out, const char *&error, bool require_asset = true) {
+    error = "invalid_binding";
+    if (!value.is<JsonArrayConst>() || value.size() != GESTURE_BINDING_COUNT) return false;
+    bool seen[GESTURE_BINDING_COUNT]{}; unsigned enabled = 0;
+    for (JsonObjectConst item : value.as<JsonArrayConst>()) {
+        if (!item["id"].is<int>() || item["id"].as<int>() < 0 || item["id"].as<int>() >= int(GESTURE_BINDING_COUNT) || !item["enabled"].is<bool>()) return false;
+        unsigned id = item["id"]; if (seen[id]) return false; seen[id] = true;
+        if (!parse_row(item,out[id],error,require_asset)) return false;
+        enabled += out[id].enabled;
+    }
+    if (enabled == 0) { error = "all_gestures_disabled"; return false; }
+    error = nullptr; return true;
+}
+bool save(const GestureBinding *source, uint32_t next_revision) {
+    JsonDocument doc; write_document(doc, source, next_revision);
+    std::string payload; serializeJson(doc, payload);
+    doc["record_crc32"] = crc32(reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
+    const size_t n = measureJson(doc); if (n == 0 || n >= kMaxJson) return false;
+    char *json = new (std::nothrow) char[n + 1]; if (!json) return false;
+    serializeJson(doc, json, n + 1);
+    Preferences preferences; bool ok = false;
+    if (preferences.begin(kNamespace, false)) {
+        // NVS replaces a blob atomically. Retain the legacy key so a failed
+        // migration never destroys the last usable v1 record.
+        ok = preferences.putBytes(kNewKey, json, n) == n; preferences.end();
+    }
+    delete[] json; return ok;
+}
+bool commit(const GestureBinding *candidate, const char *&error) {
+    // Caller already holds update_mutex. Keep the configuration gate locked
+    // through the durable write and publication: OTA cannot acknowledge its
+    // suspended state while an earlier binding edit is still committing.
+    struct CommitContext { const GestureBinding *candidate; const char *error; } context{candidate, nullptr};
+    const bool completed = device_control_configuration_execute([](void *pointer) -> bool {
+        CommitContext &context = *static_cast<CommitContext *>(pointer);
+        if (revision == UINT32_MAX) { context.error = "revision_exhausted"; return false; }
+        const uint32_t next = revision + 1;
+        if (!save(context.candidate, next)) { context.error = "storage_failed"; return false; }
+        device_control_bindings_changed();
+        { Lock lock(state_mutex); memcpy(bindings, context.candidate, sizeof(bindings)); revision = next; config_error = nullptr; }
+        EventBus::publish(EVENT_MAP_CHANGED);
+        return true;
+    }, &context);
+    error = completed ? nullptr : context.error ? context.error : "busy";
+    rt::log("config","bindings",{},completed ? rt::Ok : rt::Error,revision);
+    return completed;
+}
+uint16_t u16(const uint8_t *p) { return uint16_t(p[0]) | uint16_t(p[1]) << 8; }
+uint32_t u32(const uint8_t *p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
+uint32_t crc32(const uint8_t *p, size_t length) { uint32_t crc = ~0u; for (size_t i = 0; i < length; ++i) { crc ^= p[i]; for (int j = 0; j < 8; ++j) crc = crc >> 1 ^ (0xEDB88320u & (0u - (crc & 1u))); } return ~crc; }
+bool valid_record_crc(JsonDocument &doc) {
+    if (!doc["record_crc32"].is<uint32_t>()) return false;
+    const uint32_t expected = doc["record_crc32"];
+    doc.remove("record_crc32");
+    std::string payload; serializeJson(doc, payload);
+    return crc32(reinterpret_cast<const uint8_t *>(payload.data()), payload.size()) == expected;
+}
+bool migrate_legacy(const uint8_t *record, size_t length, GestureBinding *out) {
+    constexpr size_t entry_size = GESTURE_APP_NAME_SIZE + GESTURE_PARAMETER_SIZE;
+    if (length != 12 + GESTURE_BINDING_COUNT * entry_size + 4 || memcmp(record, "MWG1", 4) || u16(record + 4) != 1 ||
+        u16(record + 6) != GESTURE_BINDING_COUNT || record[8] != GESTURE_APP_NAME_SIZE || record[9] != GESTURE_PARAMETER_SIZE ||
+        crc32(record, length - 4) != u32(record + length - 4)) return false;
+    for (size_t i = 0; i < GESTURE_BINDING_COUNT; ++i) {
+        const char *app = (const char *)record + 12 + i * entry_size, *parameter = app + GESTURE_APP_NAME_SIZE;
+        if (!memchr(app, 0, GESTURE_APP_NAME_SIZE) || !memchr(parameter, 0, GESTURE_PARAMETER_SIZE)) return false;
+        out[i] = {}; out[i].enabled = true; copy_text(out[i].app, sizeof(out[i].app), app); copy_text(out[i].parameter, sizeof(out[i].parameter), parameter);
+        LightKind kind = LightKind::None;
+        if (!strcmp(app, "lumos")) { out[i].app[0] = out[i].parameter[0] = 0; kind = LightKind::IlluminationToggle; }
+        else if (!strcmp(app, "pov")) { out[i].app[0] = out[i].parameter[0] = 0; kind = LightKind::Pov; }
+        else if (!strcmp(app, "ha")) kind = LightKind::LegacyHa;
+        else if (!strcmp(app, "ble_keyboard")) kind = LightKind::LegacyFlow;
+        else if (!strcmp(app, "espnow")) kind = strtoul(parameter, nullptr, 0) == 3 ? LightKind::LegacyBlink : LightKind::LegacyFlow;
+        out[i].light = light_effect_defaults(kind); const char *error = nullptr;
+        if (!valid_binding(out[i], error)) return false;
+    }
+    return true;
+}
+bool consume(const char *&cursor, char *out, size_t capacity) {
+    while (*cursor && isspace((unsigned char)*cursor)) ++cursor;
+    const char *start = cursor; while (*cursor && !isspace((unsigned char)*cursor)) ++cursor;
+    size_t n = cursor - start; if (!n || n >= capacity) return false;
+    memcpy(out, start, n); out[n] = 0; return true;
+}
+bool parse_id(const char *text, size_t &id) {
+    if (!text || !*text) return false;
+    unsigned n = 0; for (; *text; ++text) { if (!isdigit((unsigned char)*text)) return false; n = n * 10 + *text - '0'; if (n >= GESTURE_BINDING_COUNT) return false; }
+    id = n; return true;
+}
+}
+void APP_binding_init() {
+    if (ready) return;
+    state_mutex = xSemaphoreCreateMutex(); update_mutex = xSemaphoreCreateMutex();
+    if (!state_mutex || !update_mutex) { DualSerial.println("[Map] Mutex allocation failed"); return; }
+    defaults(bindings); revision = 0; config_error = nullptr;
+    Preferences preferences;
+    if (preferences.begin(kNamespace, true)) {
+        const size_t length = preferences.getBytesLength(kNewKey);
+        if (length > 0) {
+            config_error = "invalid_v2_record";
+            if (length >= kMaxJson) { preferences.end(); ready = true; return; }
+            char *json = new (std::nothrow) char[length + 1](); Buffer candidate;
+            if (json && candidate.items && preferences.getBytes(kNewKey, json, length) == length) {
+                JsonDocument doc; const char *error = nullptr;
+                if (!deserializeJson(doc, json, length) && valid_record_crc(doc) && doc["schema_version"].as<int>() == 2 && doc["revision"].is<uint32_t>() &&
+                    parse_entries(doc["bindings"], candidate.items, error, false)) {
+                    memcpy(bindings, candidate.items, sizeof(bindings)); revision = doc["revision"]; ready = true; config_error = nullptr;
+                }
+            }
+            delete[] json;
+        } else if (length == 0) {
+            const size_t old_length = preferences.getBytesLength("table");
+            if (old_length) config_error = "invalid_legacy_record";
+            uint8_t *record = old_length && old_length < 4096 ? new (std::nothrow) uint8_t[old_length] : nullptr;
+            Buffer candidate;
+            if (record && candidate.items && preferences.getBytes("table", record, old_length) == old_length && migrate_legacy(record, old_length, candidate.items))
+                { memcpy(bindings, candidate.items, sizeof(bindings)); config_error = nullptr; }
+            delete[] record;
+        }
+        preferences.end();
+    }
+    if (!ready && !config_error) {
+        if (save(bindings, 1)) revision = 1;
+        else config_error = "storage_failed";
+    }
+    ready = true;
+    DualSerial.printf("[Map] Ready: 13 gestures, revision %lu\n", (unsigned long)revision);
+}
+size_t APP_binding_json(char *out, size_t capacity) {
+    if (!ready) return 0;
+    JsonDocument doc; { Lock lock(state_mutex); write_document(doc, bindings, revision); doc["config_error"] = config_error; }
+    if (!out || capacity <= measureJson(doc)) return 0;
+    return serializeJson(doc, out, capacity);
+}
+bool APP_binding_update_json(const char *json, size_t length, const char *&error) {
+    error = "invalid_request";
+    if (!ready || !json || !length || length >= kMaxJson) return false;
+    JsonDocument doc; if (deserializeJson(doc, json, length) || !doc["expected_revision"].is<uint32_t>()) return false;
+    Buffer candidate; if (!candidate.items) { error = "out_of_memory"; return false; }
+    if (doc["factory_defaults"].is<bool>() && doc["factory_defaults"].as<bool>()) defaults(candidate.items);
+    else if (!parse_entries(doc["bindings"], candidate.items, error)) return false;
+    Lock update(update_mutex);
+    if (config_error && !doc["reset"].as<bool>()) { error = "config_error_requires_reset"; return false; }
+    if (doc["expected_revision"].as<uint32_t>() != revision) { error = "revision_conflict"; return false; }
+    return commit(candidate.items, error);
+}
+bool APP_binding_feedback_enabled() { return suppress_feedback_task.load() != xTaskGetCurrentTaskHandle(); }
+namespace {
+struct Dispatch {
+    uint32_t generation;
+    rt::Trace trace;
+    const GestureBinding *draft;
+    TriggerResult *result;
+};
+void execute_locked(int gesture, uint32_t generation, uint32_t trigger, const char *source,
+                    const GestureBinding *draft, TriggerResult &result) {
+    Dispatch ctx{generation,{},draft,&result};
+    ctx.trace.source = source;
+    ctx.trace.id = result.trigger_id = trigger ? trigger : rt::next_id();
+    ctx.trace.gesture = gesture;
+    const bool accepted = device_control_execute(generation, [](void *pointer) {
+        Dispatch &d = *static_cast<Dispatch *>(pointer);
+        auto &t = d.trace;
+        auto &res = *d.result;
+        GestureBinding binding;
+        { Lock lock(state_mutex); binding = d.draft ? *d.draft : bindings[t.gesture]; }
+        const Handler *handler = binding.app[0] ? handler_for(binding.app) : nullptr;
+        if (handler) t.function = handler->name;
+        t.light = binding.light.kind == LightKind::Pov ? APP_POV_name(binding.light.asset_id)
+                                                       : light_effect_id(binding.light.kind);
+        t.brightness = binding.light.brightness;
+        t.duration = binding.light.duration_ms;
+        rt::log("binding","binding",t,rt::Info,revision,binding.enabled,binding.light.colors[0]);
+        if (config_error) res.outcome = "config_error";
+        else if (!binding.enabled) res.outcome = "disabled";
+        else {
+            rt::dispatch(t);
+            res.function_ok = true;
+            if (binding.app[0]) {
+                suppress_feedback_task.store(xTaskGetCurrentTaskHandle());
+                res.function_ok = handler && handler->validate(binding.parameter) && handler->execute(binding.parameter);
+                suppress_feedback_task.store(nullptr);
+                rt::log("function",res.function_ok ? "accepted" : "function_failed",t,res.function_ok ? rt::Info : rt::Error);
+            }
+            res.light_ok = APP_light_execute(binding.light,res.function_ok);
+            if (!res.light_ok) rt::log("light","light_failed",t,rt::Error);
+            rt::dispatch({});
+            res.outcome = !res.function_ok ? "function_failed" : !res.light_ok ? "light_failed" :
+                !binding.app[0] && binding.light.kind == LightKind::None ? "no_action" : "executed";
+        }
+        device_control_record_result(t.gesture,-1,res.outcome,d.generation);
+    }, &ctx);
+    if (!accepted) device_control_record_result(gesture,-1,"blocked",generation);
+    const bool ignored = !accepted || !strcmp(result.outcome,"disabled");
+    rt::log("binding",result.outcome,ctx.trace,ignored ? rt::Warn :
+        result.function_ok && result.light_ok ? rt::Info : rt::Error);
+}
+}
+void APP_binding_execute(int32_t gesture, uint32_t generation, uint32_t trigger) {
+    if (!ready || gesture < 0 || gesture >= int32_t(GESTURE_BINDING_COUNT)) return;
+    Lock update(update_mutex);
+    TriggerResult result;
+    execute_locked(gesture,generation,trigger,generation ? "model" : "console",nullptr,result);
+}
+bool APP_binding_request(int gesture, uint32_t expected, const char *draft, TriggerResult &result, const char *&error) {
+    error = "invalid_request";
+    if (!ready || gesture < 0 || gesture >= int(GESTURE_BINDING_COUNT)) return false;
+    GestureBinding row{};
+    if (draft) {
+        JsonDocument doc;
+        if (deserializeJson(doc,draft) || !doc["id"].is<int>() || doc["id"].as<int>() != gesture ||
+            !parse_row(doc.as<JsonObjectConst>(),row,error,true)) return false;
+    }
+    Lock update(update_mutex);
+    if (revision != expected) { error = "revision_conflict"; return false; }
+    if (config_error) { error = "config_error"; return false; }
+    execute_locked(gesture,0,0,draft ? "preview" : "tool",draft ? &row : nullptr,result);
+    error = strcmp(result.outcome,"blocked") ? nullptr : "busy";
+    return !error;
+}
+size_t APP_binding_count() { return ready ? GESTURE_BINDING_COUNT : 0; }
+uint32_t APP_binding_revision() { Lock lock(state_mutex); return revision; }
+bool APP_binding_get(size_t index, GestureBinding *out) {
+    if (!ready || !out || index >= GESTURE_BINDING_COUNT) return false;
+    Lock lock(state_mutex); *out = bindings[index]; return true;
+}
+bool APP_binding_uses_app(const char *app) {
+    if (!ready || config_error || !app || !*app) return false;
+    Lock lock(state_mutex); for (const auto &b : bindings) if (b.enabled && !strcmp(b.app, app)) return true;
+    return false;
+}
+void APP_binding_console(const char *args) {
+    if (!ready) { DualSerial.println("Error: mappings unavailable"); return; }
+    const char *cursor = args ? args : ""; char command[16]{};
+    if (!consume(cursor, command, sizeof(command))) { DualSerial.println("map list | bind <0..12> <app> [parameter] | clear <id> | reset"); return; }
+    Buffer candidate; if (!candidate.items) return;
+    Lock update(update_mutex);
+    if (config_error && strcmp(command, "list") && strcmp(command, "reset")) {
+        DualSerial.printf("Error: %s; use map reset to recover\n", config_error); return;
+    }
+    { Lock state(state_mutex); memcpy(candidate.items, bindings, sizeof(bindings)); }
+    if (!strcmp(command, "list") && blank(cursor)) {
+        DualSerial.printf("Gesture bindings (%u):\n", unsigned(GESTURE_BINDING_COUNT));
+        for (size_t i = 0; i < GESTURE_BINDING_COUNT; ++i) {
+            const GestureBinding &b = candidate.items[i];
+            if (!b.app[0]) DualSerial.printf("  [%u] <unbound>\n", unsigned(i));
+            else if (!b.parameter[0]) DualSerial.printf("  [%u] %s\n", unsigned(i), b.app);
+            else DualSerial.printf("  [%u] %s \"%s\"\n", unsigned(i), b.app, b.parameter);
+        }
         return;
     }
-
-    if (strcmp(subcommand, "list") == 0)
-    {
-        if (!remaining_is_blank(cursor))
-        {
-            DualSerial.println("Usage: map list");
-            return;
-        }
-        print_map_list();
+    const char *error = nullptr;
+    size_t changed_id = 0;
+    if (!strcmp(command, "reset") && blank(cursor)) defaults(candidate.items);
+    else {
+        char id_text[8]{}; size_t id;
+        if (!consume(cursor, id_text, sizeof(id_text)) || !parse_id(id_text, id)) { DualSerial.println("Error: gesture ID must be 0..12"); return; }
+        changed_id = id;
+        GestureBinding &b = candidate.items[id];
+        if (!strcmp(command, "clear") && blank(cursor)) { b.app[0] = b.parameter[0] = 0; }
+        else if (!strcmp(command, "bind")) {
+            char app[GESTURE_APP_NAME_SIZE]{};
+            if (!consume(cursor, app, sizeof(app))) { DualSerial.println("Error: missing app"); return; }
+            if (*cursor) ++cursor;
+            size_t length = strlen(cursor); while (length && (cursor[length - 1] == '\r' || cursor[length - 1] == '\n')) --length;
+            if (length >= GESTURE_PARAMETER_SIZE) { DualSerial.println("Error: parameter too long"); return; }
+            char parameter[GESTURE_PARAMETER_SIZE]{}; memcpy(parameter, cursor, length);
+            if (!strcmp(app, "lumos") || !strcmp(app, "pov")) {
+                if (!blank(parameter)) { DualSerial.println("Error: light app has no parameter"); return; }
+                b.app[0] = b.parameter[0] = 0;
+                b.light = light_effect_defaults(!strcmp(app, "lumos") ? LightKind::IlluminationToggle : LightKind::Pov);
+            } else {
+                copy_text(b.app, sizeof(b.app), !strcmp(app, "none") ? "" : app);
+                copy_text(b.parameter, sizeof(b.parameter), parameter);
+            }
+        } else { DualSerial.println("Error: invalid map command"); return; }
+        if (!valid_binding(b, error)) { DualSerial.printf("Error: %s\n", error); return; }
     }
-    else if (strcmp(subcommand, "bind") == 0)
-    {
-        if (s_update_mutex != nullptr)
-            xSemaphoreTake(s_update_mutex, portMAX_DELAY);
-        handle_map_bind(cursor);
-        if (s_update_mutex != nullptr)
-            xSemaphoreGive(s_update_mutex);
-    }
-    else if (strcmp(subcommand, "clear") == 0)
-    {
-        if (s_update_mutex != nullptr)
-            xSemaphoreTake(s_update_mutex, portMAX_DELAY);
-        handle_map_clear(cursor);
-        if (s_update_mutex != nullptr)
-            xSemaphoreGive(s_update_mutex);
-    }
-    else if (strcmp(subcommand, "reset") == 0)
-    {
-        if (s_update_mutex != nullptr)
-            xSemaphoreTake(s_update_mutex, portMAX_DELAY);
-        handle_map_reset(cursor);
-        if (s_update_mutex != nullptr)
-            xSemaphoreGive(s_update_mutex);
-    }
-    else
-    {
-        DualSerial.printf("Unknown map subcommand: %s\n", subcommand);
-        print_map_usage();
+    if (!commit(candidate.items, error)) DualSerial.printf("Error: %s\n", error);
+    else {
+        // These success lines are the existing Web Console command protocol.
+        if (!strcmp(command, "reset")) DualSerial.println("Gesture mappings reset to defaults");
+        else if (!strcmp(command, "clear")) DualSerial.printf("Cleared: gesture %u\n", unsigned(changed_id));
+        else DualSerial.printf("Saved: gesture %u\n", unsigned(changed_id));
+        DualSerial.printf("[Map] revision %lu\n", (unsigned long)revision);
     }
 }

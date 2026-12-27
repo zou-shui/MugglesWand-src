@@ -1,14 +1,13 @@
-/*
-    WiFi 网络管理模块：统一管理 AP / STA / ESP-NOW 的射频资源，避免冲突。
-    开机由 network_init() 根据 DeviceConfig 决定接入方式：
-      - 配置了 WiFi SSID：连接 STA，不默认开 AP；Web/TCP 走局域网
-      - 未配置：沿用原有 AP 模式
-    TCP/Web 服务与 AP 射频解耦，ap 命令/双击只切换 AP，不影响已建立的 STA 连接；
-    STA 未连接时开启 AP 会暂停自动重连（见 sta_retry_pause），避免 STA 扫描
-    把 SoftAP 的信道一起拖走。
-*/
+// Exclusive AP/STA. Only the system service task can change radio ownership.
+#include "Service/RuntimeLog.h"
+#include "NetworkPolicy.h"
+#include "NetworkHistory.h"
+#include <esp_timer.h>
+#include <esp_system.h>
+#include <atomic>
 #include "AP.h"
 #include "AP_Web.h"
+#include "ImuStream.h"
 #include "Config.h"
 #include "Service/Console.h"
 #include "Service/DeviceConfig.h"
@@ -36,44 +35,11 @@ static AsyncServer *tcpServer = nullptr;
 static AsyncClient *clients[MAX_CLIENTS] = {nullptr};
 
 static bool s_servers_started = false;
-static bool s_ap_enabled = false; // 用户意图：AP 服务开关
-static bool s_ap_started = false; // softAP 实际是否启动成功
-static bool s_espnow_enabled = false;
-
-// ESP-NOW readiness：init+add_peer 完成后置 true，deinit 前先置 false
-static volatile bool s_espnow_ready = false;
-
-// ESP-NOW 因信道不为 1 被被动停止；之后回到信道 1 时自动恢复
-static bool s_espnow_blocked = false;
-
-// 是否配置了 WiFi STA（开机后不再改变，重启生效）
+static std::atomic<bool> s_ap_started{false}, s_sta_enabled{false};
+static std::atomic<bool> s_network_suspended{false}, s_espnow_ready{false}, s_espnow_enabled{false};
+static std::atomic<bool> s_espnow_blocked{false};
 static bool s_sta_configured = false;
-
-// WiFi STA 服务开关：运行时可 toggle，开机默认跟随配置
-static bool s_sta_enabled = false;
-
-// WiFi.begin() 是否已经调用：用于过滤模式切换产生的早期 disconnect 事件
-static bool s_sta_begin_called = false;
-
-// 上次成功连接的信道缓存：开机从该信道开始扫描，跳过该信道之前的扫描。
-// s_sta_config_uses_cached_channel 表示当前 STA 配置是否使用了缓存信道；
-// 连接失败时回退到从信道 1 开始的全信道扫描。
-static uint8_t s_cached_channel = 0;
-static bool s_has_cached_channel = false;
-static bool s_sta_config_uses_cached_channel = false;
-static bool s_got_ip_since_begin = false;
-static uint8_t s_cached_failures = 0;
-
-// AP 开启期间暂停 STA 自动重连：APSTA 共用一个射频，SoftAP 信道会跟随 STA。
-// 配置的 AP 不存在时，自动重连会不断全信道扫描，把 SoftAP 一起拖到随机信道，
-// 表现为热点能搜到但无法关联。关闭 AP 后恢复重连。
-static bool s_sta_retry_paused = false;
-
-// OTA 接管网络后置 true；此时忽略 ap/espnow 切换
-static bool s_network_suspended = false;
-
-// 已下发到 WiFi 驱动的 mode：用于 update_rf_state() 幂等保护，避免重复 WiFi.mode()
-static wifi_mode_t s_current_wifi_mode = WIFI_MODE_NULL;
+static std::atomic<bool> s_online{false}, s_restart_ap{false};
 
 static char s_sta_ssid[33];
 static char s_sta_pass[64];
@@ -95,50 +61,6 @@ static void net_unlock(void)
         xSemaphoreGive(s_net_mutex);
 }
 
-// ==================== STA 重连刹车 ====================
-// APSTA 只有一套射频，SoftAP 的信道跟随 STA。STA 连不上目标 AP 时，
-// arduino-esp32 的自动重连会在断开事件里立刻 WiFi.disconnect() + WiFi.begin()，
-// 反复全信道扫描，SoftAP 随之频繁换信道，客户端能搜到却完不成认证/关联。
-// AP 开启期间先把重连停掉；关闭 AP 后再恢复。以下函数必须在持锁时调用。
-static void sta_retry_pause(void)
-{
-    if (!s_sta_configured)
-        return;
-
-    if (!s_sta_retry_paused)
-    {
-        s_sta_retry_paused = true;
-        WiFi.setAutoReconnect(false);
-        DualSerial.println("[Net] STA retry paused (AP is on)");
-    }
-
-    // 中止正在进行的扫描/连接；已连接时保持链路不动。
-    // 用底层接口是为了在未连接时静默失败（Arduino 封装会打错误日志）。
-    if (WiFi.status() != WL_CONNECTED)
-    {
-        esp_wifi_disconnect();
-    }
-}
-
-static void sta_retry_resume(void)
-{
-    if (!s_sta_enabled || !s_sta_retry_paused)
-        return;
-
-    s_sta_retry_paused = false;
-    WiFi.setAutoReconnect(true);
-
-    if (WiFi.status() != WL_CONNECTED)
-    {
-        DualSerial.printf("[Net] Resuming STA connection to \"%s\"\n", s_sta_ssid);
-        s_sta_config_uses_cached_channel = false;
-        s_cached_failures = 0;
-        WiFi.begin(s_sta_ssid, s_sta_pass);
-    }
-}
-
-// ==================== 前置声明 ====================
-static void update_rf_state(void);
 static void start_espnow(void);
 static void stop_espnow(bool blocked_by_channel);
 static void network_refresh_espnow_gate(void);
@@ -146,13 +68,6 @@ static void servers_start(void);
 static void servers_stop(void);
 static void build_mdns_hostname(void);
 static void start_mdns(void);
-static void on_wifi_event(arduino_event_id_t event);
-
-// ==================== 核心射频(RF)统一调度器 ====================
-// AP 开启时 WiFi 锁定 APSTA；ESP-NOW 切换不触发 WiFi.mode()，
-// 避免在 NimBLE 运行期间反复拆装 STA 子接口导致共存状态机崩溃。
-
-// 启动 SoftAP 并把信道固定到 1。成功返回 true；失败只记录，不影响 STA。
 static bool start_softap(void)
 {
     char ssid[33];
@@ -164,105 +79,12 @@ static bool start_softap(void)
         return false;
     }
 
-    // STA 未连接时把信道钉回 1，避免残留的扫描过程让 AP 在信道间漂移；
-    // ESP-NOW 同样依赖信道 1。STA 已连接时不能改，否则会断开 STA。
-    if (WiFi.status() != WL_CONNECTED &&
-        esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE) != ESP_OK)
-    {
-        DualSerial.println("[Net] Failed to pin AP channel to 1");
-    }
-
-    return true;
+    return esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE) == ESP_OK && uint32_t(WiFi.softAPIP()) != 0;
 }
 
-static void update_rf_state(void)
+bool network_espnow_allowed()
 {
-    wifi_mode_t want;
-    if (s_ap_enabled)
-    {
-        want = WIFI_MODE_APSTA;
-    }
-    else if (s_sta_enabled || s_espnow_enabled)
-    {
-        want = WIFI_MODE_STA;
-    }
-    else
-    {
-        want = WIFI_MODE_NULL;
-    }
-
-    // 幂等保护：避免重复触发 WiFi.mode()
-    if (want == s_current_wifi_mode)
-    {
-        // 低内存时 softAP 可能启动失败：模式已是 APSTA 但热点不存在，补启动一次
-        if (want == WIFI_MODE_APSTA && s_ap_enabled && !s_ap_started)
-        {
-            s_ap_started = start_softap();
-        }
-        return;
-    }
-
-    switch (want)
-    {
-    case WIFI_MODE_APSTA:
-        if (!WiFi.mode(WIFI_AP_STA))
-        {
-            // 状态不更新，下次调用继续重试
-            DualSerial.println("[Net] Failed to switch to WIFI_AP_STA");
-            return;
-        }
-        s_current_wifi_mode = want;
-        s_ap_started = start_softap();
-        DualSerial.println("[Net] RF Mode -> WIFI_AP_STA");
-        break;
-
-    case WIFI_MODE_STA:
-        if (!WiFi.mode(WIFI_STA))
-        {
-            DualSerial.println("[Net] Failed to switch to WIFI_STA");
-            return;
-        }
-        s_current_wifi_mode = want;
-        s_ap_started = false; // 切到纯 STA 会停掉 AP 接口
-        break;
-
-    default:
-        WiFi.softAPdisconnect(true);
-        if (!WiFi.mode(WIFI_OFF))
-        {
-            DualSerial.println("[Net] Failed to switch WiFi off");
-            return;
-        }
-        s_current_wifi_mode = want;
-        s_ap_started = false;
-        DualSerial.println("[Net] RF Mode -> WIFI_OFF");
-        break;
-    }
-}
-
-// ESP-NOW 依赖信道 1。AP/STA 处于其它信道时不允许开启。
-// STA 已启用时：
-//   - 已连接：只允许信道 1
-//   - 未连接：仅当缓存信道为 1 时提前启动，避免盲目强制信道 1 拖慢扫描；
-//     其它情况等 GOT_IP 后由 network_refresh_espnow_gate 补启。
-bool network_espnow_allowed(void)
-{
-    if (s_network_suspended)
-        return false;
-
-    if (s_ap_enabled)
-        return WiFi.channel() == 1;
-
-    if (s_sta_enabled)
-    {
-        if (WiFi.status() == WL_CONNECTED)
-            return WiFi.channel() == 1;
-
-        return s_has_cached_channel && s_cached_channel == 1;
-    }
-
-    // WiFi 开关关闭时不存在 STA 扫描，允许在信道 1 上使用 ESP-NOW
-    return true;
+    return !s_network_suspended && (s_ap_started || s_online) && WiFi.channel() == 1;
 }
 
 // 在 GOT_IP / AP 切换后重新评估 ESP-NOW 是否还能工作
@@ -299,6 +121,7 @@ static void handleDisconnect(void *arg, AsyncClient *client)
     {
         if (clients[i] == client)
         {
+            rt::log("console","tcp_disconnected");
             clients[i] = nullptr;
             DualSerial.printf("[Net] TCP Client disconnected from slot [%d]\n", i);
             break;
@@ -329,6 +152,7 @@ static void handleNewClient(void *arg, AsyncClient *client)
     }
 
     // 保存新客户端到空闲插槽
+    rt::log("console","tcp_connected");
     clients[freeIndex] = client;
 
     // 为这个新客户端注册回调
@@ -361,34 +185,6 @@ static void handleNewClient(void *arg, AsyncClient *client)
 #define AP_HEAP_GUARD_RETRY_MAX_MS (5 * 60 * 1000)
 #define AP_HEAP_GUARD_HEALTHY_MS 30000 // 恢复健康 30s 后重置退避
 
-static bool s_heap_guard_started = false;
-
-static void ap_rf_restart(void)
-{
-    net_lock();
-
-    // 关闭现有连接，但不动监听 socket
-    for (int i = 0; i < MAX_CLIENTS; i++)
-    {
-        if (clients[i] && clients[i]->connected())
-        {
-            clients[i]->close();
-        }
-        clients[i] = nullptr;
-    }
-    ap_web_close_all();
-
-    const bool was_ap = s_ap_enabled;
-    s_ap_enabled = false;
-    update_rf_state(); // APSTA -> STA(ESP-NOW) / OFF，驱动回收 AP 缓冲
-    vTaskDelay(pdMS_TO_TICKS(500));
-    s_ap_enabled = was_ap;
-    update_rf_state(); // -> APSTA，重新 softAP
-    network_refresh_espnow_gate();
-
-    net_unlock();
-}
-
 static void ap_heap_guard_task(void *param)
 {
     (void)param;
@@ -400,7 +196,7 @@ static void ap_heap_guard_task(void *param)
     while (1)
     {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        if (!s_ap_enabled)
+        if (!s_ap_started)
         {
             // 新一次 AP 会话从最小间隔重新开始
             low_since = 0;
@@ -478,7 +274,7 @@ static void ap_heap_guard_task(void *param)
                           "restarting WiFi RF (retry in %us)\n",
                           (unsigned)(int_free / 1024), (unsigned)(largest / 1024),
                           (unsigned)stations, (unsigned)(retry_interval_ms / 1000));
-        ap_rf_restart();
+        s_restart_ap = true;
     }
 }
 
@@ -504,6 +300,7 @@ static void servers_start(void)
     }
 
     ap_web_start();
+    imu_stream_server_start();
     s_servers_started = true;
 }
 
@@ -527,352 +324,342 @@ static void servers_stop(void)
     }
 
     ap_web_stop();
+    imu_stream_server_stop();
     s_servers_started = false;
     DualSerial.println("[Net] TCP + Web servers stopped");
 }
 
-// ==================== 2. 启动与状态 ====================
-void network_init(void)
+// The service task owns all ordinary transitions. The callback never waits on
+// network I/O or invokes WiFi methods (the Arduino event loop is shared).
+struct RadioEvent {
+    uint32_t epoch;
+    uint32_t at;
+    arduino_event_id_t id;
+    uint8_t reason;
+};
+static QueueHandle_t s_events = nullptr;
+static std::atomic<uint32_t> s_epoch{0}, s_overflow{0};
+static std::atomic<bool> s_ready{false};
+static net::Policy policy;
+static uint8_t s_cached_channel = 0;
+static bool s_try_cached = false;
+
+static net::History history;
+net::History &network_history() { return history; }
+static uint64_t uptime() { return esp_timer_get_time()/1000; }
+
+static void refresh_status()
 {
-    if (s_net_mutex == nullptr)
-        s_net_mutex = xSemaphoreCreateMutex();
-
-    net_lock();
-
-    s_network_suspended = false;
-    s_sta_configured = device_config_has_wifi();
-    s_sta_enabled = s_sta_configured;
-    s_got_ip_since_begin = false;
-    s_cached_failures = 0;
-
-    WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_GOT_IP);
-    WiFi.onEvent(on_wifi_event, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
-
-    if (s_sta_configured)
-    {
-        device_config_get_wifi(s_sta_ssid, sizeof(s_sta_ssid),
-                               s_sta_pass, sizeof(s_sta_pass));
-        WiFi.setAutoReconnect(true);
-
-        update_rf_state(); // -> WIFI_STA
-        build_mdns_hostname();
-        WiFi.setHostname(s_mdns_hostname);
-
-        s_sta_begin_called = true;
-
-        uint8_t cached_channel = 0;
-        if (device_config_get_wifi_channel(&cached_channel))
-        {
-            s_cached_channel = cached_channel;
-            s_has_cached_channel = true;
-            s_sta_config_uses_cached_channel = true;
-            DualSerial.printf("[Net] STA mode, connecting to \"%s\" (cached ch %u)\n",
-                              s_sta_ssid, (unsigned)cached_channel);
-            WiFi.begin(s_sta_ssid, s_sta_pass, (int32_t)cached_channel);
-        }
-        else
-        {
-            s_has_cached_channel = false;
-            s_sta_config_uses_cached_channel = false;
-            DualSerial.printf("[Net] STA mode, connecting to \"%s\"\n", s_sta_ssid);
-            WiFi.begin(s_sta_ssid, s_sta_pass);
-        }
+    auto &state = history.live;
+    state.phase = policy.phase;
+    state.mode = policy.mode;
+    state.wait = policy.wait(millis());
+    state.overflow = s_overflow.load();
+    state.clients = s_ap_started ? WiFi.softAPgetStationNum() : 0;
+    state.ip = s_ap_started ? uint32_t(WiFi.softAPIP()) : s_online ? uint32_t(WiFi.localIP()) : 0;
+    if (s_online || s_ap_started) state.channel = WiFi.channel();
+    if (s_online) {
+        int rssi = WiFi.RSSI();
+        if (rssi < 0 && rssi >= -127) state.rssi = rssi;
     }
-    else
-    {
-        s_ap_enabled = true;
-        update_rf_state(); // -> WIFI_AP_STA + softAP
-        if (s_ap_started)
-            DualSerial.printf("[Net] No WiFi config, AP started: %s\n",
-                              WiFi.softAPIP().toString().c_str());
-        else
-            DualSerial.println("[Net] No WiFi config, AP failed to start");
-    }
-
-    servers_start();
-
-    if (!s_heap_guard_started)
-    {
-        s_heap_guard_started = true;
-        xTaskCreatePinnedToCore(ap_heap_guard_task, "ap_heap_guard", 3072,
-                                nullptr, 1, nullptr, 0);
-    }
-
-    net_unlock();
+}
+static void record(const char *kind, uint8_t reason=0, uint32_t duration=0,
+                   int32_t result=0, uint64_t at=0)
+{
+    refresh_status();
+    const bool trouble = reason || result || strstr(kind,"failed") || strstr(kind,"lost") ||
+                         strstr(kind,"timeout") || !strcmp(kind,"sta_disconnected");
+    rt::log("network",kind,{},trouble ? rt::Warn : rt::Info,
+            reason, history.live.rssi, duration ? duration : history.live.wait);
+    history.append(at ? at : uptime(), kind,
+        heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        reason, duration, result);
+}
+void network_print_summary()
+{
+    auto status = history.status();
+    DualSerial.printf("[Net] %s %s, retries=%lu losses=%lu last=%s (%u) recovery=%lums\n",
+        status.mode == net::Mode::STA ? "STA" : "AP", net::phaseName(status.phase),
+        (unsigned long)status.retries, (unsigned long)status.losses, status.lastLoss,
+        (unsigned)status.lastReason, (unsigned long)status.recovery);
 }
 
-bool network_is_sta_configured(void)
+static void on_wifi_event(arduino_event_t *event)
 {
-    return s_sta_configured;
-}
-
-bool network_is_sta_enabled(void)
-{
-    return s_sta_configured && s_sta_enabled;
-}
-
-bool network_is_sta_connected(void)
-{
-    if (!s_sta_enabled || s_network_suspended)
-        return false;
-
-    const wifi_mode_t mode = WiFi.getMode();
-    return (mode & WIFI_MODE_STA) != 0 && WiFi.status() == WL_CONNECTED;
-}
-
-const char *network_get_mdns_hostname(void)
-{
-    return s_mdns_hostname;
-}
-
-void network_handle_sta_got_ip(int32_t channel)
-{
-    if (s_network_suspended || !s_sta_enabled)
+    const auto id = event->event_id;
+    if (id != ARDUINO_EVENT_WIFI_STA_DISCONNECTED && id != ARDUINO_EVENT_WIFI_STA_GOT_IP &&
+        id != ARDUINO_EVENT_WIFI_STA_LOST_IP && id != ARDUINO_EVENT_WIFI_AP_STOP &&
+        id != ARDUINO_EVENT_WIFI_AP_STACONNECTED && id != ARDUINO_EVENT_WIFI_AP_STADISCONNECTED)
         return;
-
-    net_lock();
-
-    if (s_network_suspended || !s_sta_enabled)
-    {
-        net_unlock();
-        return;
-    }
-
-    const int ch = channel > 0 ? (int)channel : (int)WiFi.channel();
-    char ip[16] = {};
-    WiFi.localIP().toString().toCharArray(ip, sizeof(ip));
-
-    DualSerial.printf("[Net] WiFi connected: \"%s\", IP %s, ch %d, RSSI %d dBm\n",
-                      s_sta_ssid, ip, ch, (int)WiFi.RSSI());
-
-    s_got_ip_since_begin = true;
-    s_cached_failures = 0;
-
-    // 记录本次实际连接的信道，供下次开机从该信道开始扫描。
-    // 只有变化时才写 NVS，避免频繁擦写。
-    const uint8_t current_channel = WiFi.channel();
-    if (current_channel >= 1 && current_channel <= 14 &&
-        (!s_has_cached_channel || current_channel != s_cached_channel))
-    {
-        if (device_config_set_wifi_channel(current_channel))
-        {
-            s_cached_channel = current_channel;
-            s_has_cached_channel = true;
-        }
-    }
-
-    start_mdns();
-    DualSerial.printf("[Net] Web UI: http://%s/ or http://%s.local/\n",
-                      ip, s_mdns_hostname);
-
-    network_refresh_espnow_gate();
-
-    net_unlock();
+    RadioEvent item{s_epoch.load(), millis(), id, 0};
+    if (id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED)
+        item.reason = event->event_info.wifi_sta_disconnected.reason;
+    if (s_events && !xQueueSend(s_events, &item, 0)) ++s_overflow;
 }
 
-void network_handle_sta_disconnected(void)
+static void close_sessions()
 {
-    if (s_network_suspended)
-        return;
-
-    // 手动关闭 STA 导致的事件：不再重连，也不必打印“retrying”
-    if (!s_sta_enabled)
-        return;
-
-    // AP 开启期间不允许 STA 继续扫描重连（会拖走 SoftAP 的信道）。
-    // Arduino 核心在断开事件里可能已抢先发起一次重连（首次断开必重试），
-    // 这里把它按下去。
-    if (s_ap_enabled)
-    {
-        net_lock();
-        sta_retry_pause();
-        net_unlock();
+    imu_stream_disconnect();
+    ap_web_close_all();
+    for (auto &client : clients) {
+        if (client && client->connected()) client->close();
+        client = nullptr;
     }
-
-    // 缓存信道连不上时回退到全信道扫描：
-    //   - 开机后首次连接就失败：立即回退，避免 Arduino 核心再次撞同一个信道
-    //   - 已经成功连接过：连续失败两次再回退，避免路由器短暂抖动就丢弃缓存
-    if (s_sta_config_uses_cached_channel && !s_ap_enabled)
-    {
-        if (s_cached_failures < 0xFF)
-            ++s_cached_failures;
-
-        const bool fallback = !s_got_ip_since_begin || s_cached_failures >= 2;
-        if (fallback)
-        {
-            net_lock();
-            if (!s_ap_enabled)
-            {
-                s_sta_config_uses_cached_channel = false;
-                s_cached_failures = 0;
-                DualSerial.println("[Net] First connect attempt timed out, rescanning");
-                WiFi.begin(s_sta_ssid, s_sta_pass);
-            }
-            net_unlock();
-        }
-    }
-
-    static uint32_t last_log_ms = 0;
-    const uint32_t now = millis();
-    if (now - last_log_ms >= 5000)
-    {
-        last_log_ms = now;
-        DualSerial.printf("[Net] WiFi disconnected (status %d), %s\n",
-                          (int)WiFi.status(),
-                          s_sta_retry_paused ? "auto-retry paused" : "retrying...");
-    }
-
-    // 不在这里恢复 ESP-NOW：信道可能仍是旧值，等下一次 GOT_IP 再判断
-}
-
-void network_suspend(void)
-{
-    if (s_network_suspended)
-        return;
-
-    net_lock();
-
-    if (s_network_suspended)
-    {
-        net_unlock();
-        return;
-    }
-
-    s_network_suspended = true;
-
-    servers_stop();
-
-    if (s_mdns_started)
-    {
+    if (s_mdns_started) {
         MDNS.end();
         s_mdns_started = false;
     }
+}
 
-    if (s_espnow_ready || s_espnow_enabled)
-    {
-        s_espnow_ready = false;
-        s_espnow_enabled = false;
-        esp_now_deinit();
-    }
+static bool valid_ip()
+{
+    wifi_ap_record_t ap{};
+    return WiFi.getMode() == WIFI_MODE_STA && WiFi.status() == WL_CONNECTED &&
+           uint32_t(WiFi.localIP()) != 0 && esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+}
 
-    s_ap_enabled = false;
+static void failed(uint32_t now, const char *why, uint8_t reason = 0, int32_t result = 0)
+{
+    const bool online = policy.phase == net::Phase::Online;
+    if (!policy.fail(now)) return;
+    s_epoch = policy.epoch;
+    s_online = false;
     s_ap_started = false;
-    s_current_wifi_mode = WIFI_MODE_NULL;
-    WiFi.disconnect(true);
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_OFF);
-
-    DualSerial.println("[Net] Network suspended for OTA");
-
-    net_unlock();
+    s_try_cached = false;
+    if (s_espnow_enabled) stop_espnow(true);
+    const uint64_t at = uptime() - uint32_t(millis() - now);
+    if (online && policy.mode == net::Mode::STA) {
+        ++history.live.losses;
+        history.live.outage = at;
+        history.live.lastReason = reason;
+        history.live.lastLoss = why;
+    }
+    record(why, reason, 0, result, at);
+    if (online) close_sessions();
+    // Even with autoReconnect disabled Arduino can retry the first loss
+    // before delivering our callback. Cancel that attempt before backoff.
+    if (WiFi.getMode() & WIFI_MODE_STA) esp_wifi_disconnect();
+    if (policy.mode == net::Mode::AP && WiFi.getMode() != WIFI_MODE_NULL)
+        WiFi.mode(WIFI_OFF);
+    DualSerial.printf("[Net] %s reason=%u, retry in %lu ms\n", why, unsigned(reason),
+                      (unsigned long)policy.delay);
 }
 
-// ==================== 3. AP / WiFi STA 控制 ====================
-void ap_toggle(void)
+static void sta_online(uint32_t now)
 {
-    net_lock();
-
-    if (s_network_suspended)
-    {
-        DualSerial.println("[Net] AP toggle ignored (network suspended)");
-        net_unlock();
-        return;
-    }
-
-    if (s_ap_enabled)
-    {
-        s_ap_enabled = false;
-        update_rf_state();
-        sta_retry_resume();
-        DualSerial.println("[Net] AP stopped");
-    }
-    else
-    {
-        // 先停 STA 重连，避免 APSTA 启动后 STA 扫描把 AP 信道拖走
-        sta_retry_pause();
-        s_ap_enabled = true;
-        update_rf_state();
-        if (s_ap_started)
-            DualSerial.printf("[Net] AP started: %s (ch %u)\n",
-                              WiFi.softAPIP().toString().c_str(),
-                              (unsigned)WiFi.channel());
-        else
-            DualSerial.println("[Net] AP failed to start");
-    }
-
+    if (!policy.up(now)) return;
+    s_online = true;
+    s_try_cached = false;
+    const uint8_t channel = WiFi.channel();
+    if (channel >= 1 && channel <= 14 && channel != s_cached_channel &&
+        device_config_set_wifi_channel(channel)) s_cached_channel = channel;
+    if (history.live.outage) {
+        history.live.recovery = uptime()-history.live.outage;
+        history.live.outage = 0;
+        record("recovered", 0, history.live.recovery);
+    } else record("got_ip");
+    start_mdns();
     network_refresh_espnow_gate();
-    net_unlock();
+    DualSerial.printf("[Net] STA online IP %s, ch %u, RSSI %d dBm\n",
+                      WiFi.localIP().toString().c_str(), unsigned(channel), (int)WiFi.RSSI());
 }
 
-bool ap_is_running(void)
+static void start_attempt(uint32_t now)
 {
-    // 返回实际状态：softAP 启动失败时网页图标不应显示“已开启”
-    return s_ap_enabled && s_ap_started;
+    if (!policy.start(now)) return;
+    if (policy.failures) ++history.live.retries;
+    record(policy.mode == net::Mode::AP ? "ap_start" :
+           s_try_cached ? "sta_cached" : "sta_scan");
+    s_epoch = policy.epoch;
+    WiFi.setAutoReconnect(false);
+    if (policy.mode == net::Mode::AP) {
+        if (!WiFi.mode(WIFI_AP) || !start_softap() || WiFi.getMode() != WIFI_MODE_AP) {
+            failed(now, "ap_start_failed");
+            return;
+        }
+        s_ap_started = true;
+        policy.up(now);
+        record("ap_ready");
+        network_refresh_espnow_gate();
+        DualSerial.printf("[Net] AP ready: %s\n", WiFi.softAPIP().toString().c_str());
+        return;
+    }
+    if (!WiFi.mode(WIFI_STA)) {
+        failed(now, "sta_mode_failed");
+        return;
+    }
+    if (!s_mdns_hostname[0]) build_mdns_hostname();
+    WiFi.setHostname(s_mdns_hostname);
+    // configure without starting another connection if an old SDK attempt
+    // is still winding down. begin(false) returns the last status (which can
+    // be stale), so check the installed config and the actual connect result.
+    const uint8_t channel = s_try_cached ? s_cached_channel : 0;
+    WiFi.begin(s_sta_ssid, s_sta_pass, channel, nullptr, false);
+    wifi_config_t config{};
+    if (esp_wifi_get_config(WIFI_IF_STA, &config) != ESP_OK ||
+        strncmp((char *)config.sta.ssid, s_sta_ssid, sizeof(config.sta.ssid)) ||
+        strncmp((char *)config.sta.password, s_sta_pass, sizeof(config.sta.password)) ||
+        config.sta.channel != channel) {
+        failed(now, "config_failed");
+        return;
+    }
+    if (valid_ip()) sta_online(now);
+    else {
+        const int result = esp_wifi_connect();
+        if (result != ESP_OK) failed(now, "connect_failed", 0, result);
+        else record("connect_requested");
+    }
 }
 
-// 开/关 WiFi STA。关闭时只断 STA，AP 与 ESP-NOW 保持原状态；
-// 开启时若 AP 也开着，只尝试连接一次（全信道扫描会拖走 SoftAP 的信道）。
-void wifi_toggle(void)
+static void poll_locked(uint32_t now)
 {
-    net_lock();
-
-    if (s_network_suspended)
-    {
-        DualSerial.println("[Net] WiFi toggle ignored (network suspended)");
-        net_unlock();
-        return;
-    }
-
-    if (!s_sta_configured)
-    {
-        DualSerial.println("[Net] WiFi toggle ignored (no WiFi configured)");
-        net_unlock();
-        return;
-    }
-
-    if (s_sta_enabled)
-    {
-        s_sta_enabled = false;
-        s_sta_retry_paused = true;
+    if (s_network_suspended) return;
+    const bool sta = policy.mode == net::Mode::STA;
+    if (!sta && (WiFi.getMode() & WIFI_MODE_STA)) {
+        // A delayed framework retry must not leave STA enabled in AP mode.
         WiFi.setAutoReconnect(false);
-        esp_wifi_disconnect(); // 只断 STA，AP 不受影响；未连接时静默失败
-
-        if (s_mdns_started)
-        {
-            MDNS.end();
-            s_mdns_started = false;
-        }
-
-        // AP 开着时仍保持 APSTA（避免重启 AP）；否则关掉射频或退回 ESP-NOW 所需模式
-        update_rf_state();
-        DualSerial.println("[Net] WiFi STA stopped");
+        esp_wifi_disconnect();
+        if (!WiFi.mode(WIFI_AP)) WiFi.mode(WIFI_OFF);
+        record("stale_retry_cancelled");
     }
-    else
-    {
-        s_sta_enabled = true;
-
-        if (s_ap_enabled)
-        {
-            // 只发起一次连接：失败后保持暂停自动重连，等 AP 关闭再恢复
-            s_sta_retry_paused = true;
-            WiFi.setAutoReconnect(false);
-            update_rf_state(); // 已是 APSTA，不会重启 AP
-            s_sta_config_uses_cached_channel = false;
-            s_cached_failures = 0;
-            WiFi.begin(s_sta_ssid, s_sta_pass);
-            DualSerial.printf("[Net] WiFi STA enabled (single attempt while AP is on): \"%s\"\n",
-                              s_sta_ssid);
+    RadioEvent item;
+    while (s_events && xQueueReceive(s_events, &item, 0)) {
+        if (!policy.accepts(item.epoch)) {
+            if (item.id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED && item.reason)
+                record("previous_attempt", item.reason, 0, 0, uptime()-uint32_t(millis()-item.at));
+            continue;
         }
-        else
-        {
-            s_sta_retry_paused = true; // 统一走 resume：恢复自动重连并发起连接
-            update_rf_state();         // -> WIFI_STA
-            sta_retry_resume();
-            DualSerial.printf("[Net] WiFi STA enabled: \"%s\"\n", s_sta_ssid);
+        if (!sta && item.id == ARDUINO_EVENT_WIFI_AP_STOP && !uint32_t(WiFi.softAPIP()))
+            failed(item.at, "ap_lost");
+        if (!sta && (item.id == ARDUINO_EVENT_WIFI_AP_STACONNECTED ||
+                     item.id == ARDUINO_EVENT_WIFI_AP_STADISCONNECTED))
+            record(item.id == ARDUINO_EVENT_WIFI_AP_STACONNECTED ? "client_join" : "client_leave");
+        if (sta && (item.id == ARDUINO_EVENT_WIFI_STA_DISCONNECTED ||
+                    item.id == ARDUINO_EVENT_WIFI_STA_LOST_IP)) {
+            const char *kind = item.id == ARDUINO_EVENT_WIFI_STA_LOST_IP ?
+                                "lost_ip" : "sta_disconnected";
+            if (item.reason == WIFI_REASON_ASSOC_LEAVE && policy.phase == net::Phase::Starting)
+                record("previous_attempt", item.reason);
+            else if (!valid_ip()) failed(item.at, kind, item.reason);
+            else {
+                // The driver already recovered between two service ticks.
+                uint32_t duration = millis()-item.at;
+                if (policy.phase == net::Phase::Online) {
+                    ++history.live.losses;
+                    history.live.lastLoss = kind;
+                    history.live.lastReason = item.reason;
+                    history.live.recovery = duration;
+                    close_sessions();
+                    start_mdns();
+                    network_refresh_espnow_gate();
+                }
+                record("driver_recovered", item.reason, duration);
+            }
         }
     }
+    if (!sta && s_restart_ap.exchange(false) && s_ap_started)
+        failed(now, "ap_heap_recovery");
+    if (policy.phase == net::Phase::Online) {
+        policy.stable(now);
+        if (sta && !valid_ip()) failed(now, "link_lost");
+        if (!sta && (WiFi.getMode() != WIFI_MODE_AP || !uint32_t(WiFi.softAPIP())))
+            failed(now, "ap_lost");
+    }
+    if (sta && policy.phase == net::Phase::Starting) {
+        if (valid_ip()) sta_online(now);
+        else if (policy.expired(now)) failed(now, "connect_timeout");
+    }
+    start_attempt(millis());
+}
 
-    network_refresh_espnow_gate();
+void network_poll()
+{
+    if (!s_ready || s_network_suspended) return;
+    net_lock();
+    poll_locked(millis());
+    refresh_status();
+    history.publish();
+    net_unlock();
+}
+
+void network_init()
+{
+    s_net_mutex = xSemaphoreCreateMutex();
+    s_events = xQueueCreate(64, sizeof(RadioEvent));
+    net_lock();
+    s_sta_configured = device_config_has_wifi();
+    if (s_sta_configured) {
+        device_config_get_wifi(s_sta_ssid, sizeof(s_sta_ssid), s_sta_pass, sizeof(s_sta_pass));
+        s_try_cached = device_config_get_wifi_channel(&s_cached_channel);
+    }
+    WiFi.onEvent(on_wifi_event);
+    policy.boot(s_sta_configured, millis());
+    s_sta_enabled = policy.mode == net::Mode::STA;
+    history.live.configured = s_sta_configured;
+    history.live.boot = rt::boot();
+    if (!s_events) ++s_overflow;
+    record("boot");
+    start_attempt(millis());
+    servers_start();
+    xTaskCreatePinnedToCore(ap_heap_guard_task, "ap_heap_guard", 3072, nullptr, 1, nullptr, 0);
+    s_ready = true;
+    net_unlock();
+}
+
+bool network_is_sta_configured() { return s_sta_configured; }
+bool network_is_sta_enabled() { return s_sta_enabled && !s_network_suspended; }
+bool network_is_sta_connected() { return network_is_sta_enabled() && s_online; }
+const char *network_get_mdns_hostname() { return s_mdns_hostname; }
+bool ap_is_running() { return s_ap_started && !s_network_suspended; }
+
+void network_select(bool sta, const char *source)
+{
+    if (!s_ready || s_network_suspended) return;
+    net_lock();
+    if (sta && !s_sta_configured) record("missing_config");
+    if (!policy.select(sta ? net::Mode::STA : net::Mode::AP, millis())) {
+        DualSerial.println(sta && !s_sta_configured ?
+            "[Net] No home Wi-Fi configured. Configure and reboot first." : "[Net] Already in requested mode");
+        net_unlock();
+        return;
+    }
+    s_epoch = policy.epoch;
+    s_online = false;
+    s_ap_started = false;
+    s_restart_ap = false;
+    s_sta_enabled = sta;
+    history.live.source = !strcmp(source, "button") ? "button" : "console";
+    history.live.outage = 0;
+    history.live.channel = 0;
+    record(history.live.source);
+    DualSerial.printf("[Net] %s -> %s\n",source,sta ? "STA" : "AP");
+    close_sessions();
+    if (s_espnow_enabled) stop_espnow(true);
+    WiFi.setAutoReconnect(false);
+    if (WiFi.getMode() & WIFI_MODE_STA) esp_wifi_disconnect();
+    s_try_cached = sta && s_cached_channel != 0;
+    start_attempt(millis());
+    net_unlock();
+}
+
+void network_suspend(const char *source)
+{
+    if (s_network_suspended) return;
+    net_lock();
+    s_network_suspended = true;
+    policy.suspend();
+    s_epoch = policy.epoch;
+    s_online = false;
+    s_sta_enabled = s_ap_started = false;
+    record(source);
+    servers_stop();
+    if (s_mdns_started) { MDNS.end(); s_mdns_started = false; }
+    if (s_espnow_enabled) stop_espnow(false);
+    WiFi.setAutoReconnect(false);
+    if (WiFi.getMode() & WIFI_MODE_STA) esp_wifi_disconnect();
+    WiFi.mode(WIFI_OFF);
+    DualSerial.printf("[Net] suspended for %s\n", source);
     net_unlock();
 }
 
@@ -894,7 +681,17 @@ void ap_print(const char *buffer, size_t length)
 }
 
 // ==================== 4. ESP-NOW 模块实现 ====================
-static void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {}
+// Keep one packet outstanding, including the 30 ms broadcast heartbeat.
+// Otherwise its callback could be reported as a gesture acknowledgement.
+static std::atomic<bool> tx_busy{false};
+static rt::Trace tx_owner;
+static void OnDataSent(const uint8_t *, esp_now_send_status_t status) {
+    if (!tx_busy.load()) return;
+    auto t = tx_owner;
+    if (t.id) rt::log("espnow",status == ESP_NOW_SEND_SUCCESS ? "sent_unconfirmed" : "send_failed",
+                      t,status == ESP_NOW_SEND_SUCCESS ? rt::Warn : rt::Error,status);
+    tx_busy = false;
+}
 
 static void start_espnow(void)
 {
@@ -908,27 +705,17 @@ static void start_espnow(void)
             DualSerial.printf("[Net] ESP-NOW disabled: WiFi channel %u (requires channel 1)\n",
                               (unsigned)WiFi.channel());
         }
-        if (s_sta_configured)
-            s_espnow_blocked = true;
+        rt::log("espnow","channel_blocked",{},rt::Warn,WiFi.channel());
+        s_espnow_blocked = true;
         return;
     }
 
     s_espnow_enabled = true;
-    update_rf_state();
-
-    // 未与 AP/STA 关联时，射频可能停留在旧信道；显式回到 1
-    if (!s_ap_enabled && WiFi.status() != WL_CONNECTED)
-    {
-        const esp_err_t err = esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
-        if (err != ESP_OK)
-            DualSerial.printf("[Net] Failed to set channel 1 (%d)\n", (int)err);
-    }
-
     if (esp_now_init() != ESP_OK)
     {
+        rt::log("espnow","init_failed",{},rt::Error);
         DualSerial.println("[Net] ESP-NOW Init Failed!");
         s_espnow_enabled = false; // init 失败回滚 flag
-        update_rf_state();
         return;
     }
 
@@ -938,13 +725,18 @@ static void start_espnow(void)
     esp_now_peer_info_t peerInfo;
     memset(&peerInfo, 0, sizeof(peerInfo));
     memcpy(peerInfo.peer_addr, broadcastMac, 6);
+    peerInfo.ifidx = s_ap_started ? WIFI_IF_AP : WIFI_IF_STA;
     peerInfo.channel = 0;
     peerInfo.encrypt = false;
     if (esp_now_add_peer(&peerInfo) != ESP_OK)
     {
+        rt::log("espnow","peer_failed",{},rt::Error);
         DualSerial.println("[Net] ESP-NOW add broadcast peer failed");
+        stop_espnow(true);
+        return;
     }
 
+    rt::log("espnow","started");
     s_espnow_ready = true;
     s_espnow_blocked = false;
     DualSerial.println("[Net] ESP-NOW Started");
@@ -961,12 +753,10 @@ static void stop_espnow(bool blocked_by_channel)
     if (was_running)
     {
         esp_now_deinit();
-        update_rf_state();
+        if (tx_busy && tx_owner.id) rt::log("espnow","interrupted",tx_owner,rt::Warn);
+        tx_busy = false;
+        rt::log("espnow","stopped");
         DualSerial.println("[Net] ESP-NOW Stopped");
-    }
-    else
-    {
-        update_rf_state();
     }
 }
 
@@ -996,8 +786,8 @@ void espnow_toggle(void)
                               (unsigned)WiFi.channel());
         }
         // 记录本次启动请求，等 WiFi 回到信道 1 时由 network_refresh_espnow_gate 补启
-        if (s_sta_configured)
-            s_espnow_blocked = true;
+        rt::log("espnow","channel_blocked",{},rt::Warn,WiFi.channel());
+        s_espnow_blocked = true;
         net_unlock();
         return;
     }
@@ -1014,10 +804,16 @@ bool espnow_is_running(void)
 // 通用底层发送接口：把具体的数据内容与长度完全解耦给外部
 bool espnow_send_data(const uint8_t *data, size_t len)
 {
-    if (!s_espnow_ready || data == nullptr || len == 0)
+    auto t = rt::current();
+    if (!s_espnow_ready || !data || !len || tx_busy.exchange(true)) {
+        if (t.id) rt::log("espnow",!s_espnow_ready ? (s_espnow_blocked ? "channel_blocked" : "offline") : "busy",t,rt::Error);
         return false;
-
-    return (esp_now_send(broadcastMac, data, len) == ESP_OK);
+    }
+    tx_owner = t;
+    auto err = esp_now_send(broadcastMac,data,len);
+    if (err != ESP_OK) tx_busy = false;
+    if (t.id) rt::log("espnow",err == ESP_OK ? "submitted" : "send_failed",t,err == ESP_OK ? rt::Info : rt::Error,err);
+    return err == ESP_OK;
 }
 
 // ==================== 5. mDNS 与 WiFi 事件 ====================
@@ -1067,30 +863,13 @@ static void start_mdns(void)
         MDNS.addService("http", "tcp", 80);
         s_mdns_started = true;
     }
-    else
-    {
-        DualSerial.println("[Net] mDNS start failed");
-    }
 }
 
-static void on_wifi_event(arduino_event_id_t event)
-{
-    // AP-only 模式下 WiFi.mode 切换也可能触发 STA 事件，直接忽略
-    if (!s_sta_configured)
-        return;
-
-    switch (event)
-    {
-    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-        EventBus::publish(EVENT_NET_STA_GOT_IP, (int32_t)WiFi.channel());
-        break;
-
-    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-        if (s_sta_begin_called)
-            EventBus::publish(EVENT_NET_STA_DISCONNECTED);
-        break;
-
-    default:
-        break;
+void espnow_set_enabled(bool enabled) {
+    net_lock();
+    if (!s_network_suspended) {
+        if (enabled) start_espnow();
+        else stop_espnow(false);
     }
+    net_unlock();
 }

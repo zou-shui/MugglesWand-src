@@ -33,10 +33,6 @@ enum EventID
     EVENT_SYS_ESPNOW,   // 无参数
     EVENT_SYS_WIFI,     // 无参数
 
-    // --- 网络事件（由 WiFi 事件回调发布，Service 任务处理）---
-    EVENT_NET_STA_GOT_IP,       // STA 获取到 IP, param1: WiFi 信道
-    EVENT_NET_STA_DISCONNECTED, // STA 断开, 无参数
-
     EVENT_BTN_SHORT_PRESS, // 按键短按事件, 参数为连击次数 (1=单击, 2=双击, 3=三击)
 
     // --- IMU 事件 ---
@@ -51,6 +47,7 @@ enum EventID
 
     // --- 手势映射事件 ---
     EVENT_MAP_CHANGED, // 映射表被 bind/clear/reset 修改, 无参数
+    EVENT_DEVICE_SETTINGS_CHANGED, // Persistent recognition/debug preferences changed.
 
     // --- 电源事件 ---
     EVENT_POWER_CHARGING,     // 充电中, 无参数
@@ -77,6 +74,7 @@ union EventParam
 struct SystemEvent
 {
     EventID id;
+    uint32_t trigger_id;
     EventParam param1; // 语义由各 EventID 约定
     EventParam param2; // 语义由各 EventID 约定
 };
@@ -112,5 +110,5 @@ public:
     /// @param param1  事件参数1（语义由事件约定）
     /// @param param2  事件参数2（语义由事件约定）
     /// @return true 至少成功投递到一个订阅者，false 无订阅者或失败
-    static bool publish(EventID eventId, EventParam param1 = 0, EventParam param2 = 0);
+    static bool publish(EventID eventId, EventParam param1 = 0, EventParam param2 = 0, uint32_t trigger_id = 0);
 };

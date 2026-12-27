@@ -14,31 +14,25 @@ void network_init(void);
 // 是否配置了 WiFi STA（SSID 非空）
 bool network_is_sta_configured(void);
 
-// WiFi STA 服务是否开启（运行时可切换）
+// Selected mode and confirmed IP are separate.
 bool network_is_sta_enabled(void);
-
-// STA 是否已连接并拿到 IP
 bool network_is_sta_connected(void);
-
-// ==================== WiFi STA 控制接口 ====================
-// 开/关 WiFi STA：关闭时断开连接并停止自动重连，AP 与 ESP-NOW 不受影响
-void wifi_toggle(void);
+void network_poll();
+void network_select(bool sta, const char *source);
+void network_print_summary();
+class AsyncWebServer;
+void network_register_routes(AsyncWebServer &server);
 
 // 当前射频信道是否允许 ESP-NOW（ESP-NOW 依赖信道 1）
 bool network_espnow_allowed(void);
 
-// 由 Service 任务处理 WiFi 事件
-void network_handle_sta_got_ip(int32_t channel);
-void network_handle_sta_disconnected(void);
-
-// OTA 接管网络前调用：停止 Web/TCP/mDNS/AP/STA/ESP-NOW
-void network_suspend(void);
+// Stop normal networking until restart. OTA owns the radio after this point.
+void network_suspend(const char *source = "ota");
 
 // mDNS 主机名（STA 模式由 BLE 名称 + MAC 后缀生成；未启动时为空串）
 const char *network_get_mdns_hostname(void);
 
 // ==================== AP 控制接口 ====================
-void ap_toggle(void);
 bool ap_is_running(void);
 void ap_print(const char *buffer, size_t length);
 
@@ -46,3 +40,5 @@ void ap_print(const char *buffer, size_t length);
 void espnow_toggle(void);
 bool espnow_is_running(void);
 bool espnow_send_data(const uint8_t *data, size_t len);
+
+void espnow_set_enabled(bool enabled);

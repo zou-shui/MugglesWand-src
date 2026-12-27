@@ -528,8 +528,20 @@ bool device_config_has_mqtt(void)
     return configured;
 }
 
+// Configuration revisions are scoped to the running boot ID.
+static uint32_t config_revision = 1;
+std::recursive_mutex &device_config_mutex() {
+    static std::recursive_mutex guard;
+    return guard;
+}
+uint32_t device_config_revision() {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
+    return config_revision;
+}
+
 bool device_config_set_ble_name(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (!valid_ble_name(value))
     {
         DualSerial.printf("Error: BLE name must be 1-%u bytes\n",
@@ -541,11 +553,13 @@ bool device_config_set_ble_name(const char *value)
         return false;
 
     DualSerial.printf("Saved: BLE name = \"%s\" (reboot to apply)\n", value);
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_ap_ssid(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (!valid_ssid(value))
     {
         DualSerial.printf("Error: AP SSID must be 1-%u bytes\n",
@@ -557,11 +571,13 @@ bool device_config_set_ap_ssid(const char *value)
         return false;
 
     DualSerial.printf("Saved: AP SSID = \"%s\" (reboot to apply)\n", value);
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_ap_pass(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (!valid_ap_pass(value))
     {
         DualSerial.printf("Error: AP password must be %u-%u bytes\n",
@@ -573,11 +589,13 @@ bool device_config_set_ap_pass(const char *value)
         return false;
 
     DualSerial.println("Saved: AP password (reboot to apply)");
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_wifi_ssid(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (value == nullptr || value[0] == '\0' || !valid_wifi_ssid(value))
     {
         DualSerial.printf("Error: WiFi SSID must be 1-%u bytes\n",
@@ -589,11 +607,13 @@ bool device_config_set_wifi_ssid(const char *value)
         return false;
 
     DualSerial.printf("Saved: WiFi SSID = \"%s\" (reboot to apply)\n", value);
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_wifi_pass(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (!valid_wifi_pass(value))
     {
         DualSerial.printf("Error: WiFi password must be 0 or %u-%u bytes\n",
@@ -605,11 +625,13 @@ bool device_config_set_wifi_pass(const char *value)
         return false;
 
     DualSerial.println("Saved: WiFi password (reboot to apply)");
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_mqtt_host(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (value == nullptr || value[0] == '\0' || !valid_mqtt_host(value))
     {
         DualSerial.printf("Error: MQTT host must be 1-%u bytes without spaces\n",
@@ -621,11 +643,13 @@ bool device_config_set_mqtt_host(const char *value)
         return false;
 
     DualSerial.printf("Saved: MQTT host = \"%s\" (reboot to apply)\n", value);
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_mqtt_port(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     uint16_t port = 0;
     if (!parse_port(value, port))
     {
@@ -638,11 +662,13 @@ bool device_config_set_mqtt_port(const char *value)
 
     DualSerial.printf("Saved: MQTT port = %u (reboot to apply)\n",
                       (unsigned)port);
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_mqtt_user(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (!valid_mqtt_user(value))
     {
         DualSerial.printf("Error: MQTT user must be 0-%u bytes\n",
@@ -654,11 +680,13 @@ bool device_config_set_mqtt_user(const char *value)
         return false;
 
     DualSerial.printf("Saved: MQTT user = \"%s\" (reboot to apply)\n", value);
+    ++config_revision;
     return true;
 }
 
 bool device_config_set_mqtt_pass(const char *value)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     if (!valid_mqtt_pass(value))
     {
         DualSerial.printf("Error: MQTT password must be 0-%u bytes\n",
@@ -670,11 +698,13 @@ bool device_config_set_mqtt_pass(const char *value)
         return false;
 
     DualSerial.println("Saved: MQTT password (reboot to apply)");
+    ++config_revision;
     return true;
 }
 
 bool device_config_clear_wifi(void)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     static const char *const keys[] = {kKeyWifiSsid, kKeyWifiPass, kKeyWifiCh};
     if (!remove_keys(keys, sizeof(keys) / sizeof(keys[0])))
         return false;
@@ -687,11 +717,13 @@ bool device_config_clear_wifi(void)
     portEXIT_CRITICAL(&s_lock);
 
     DualSerial.println("Cleared: WiFi config (reboot to apply)");
+    ++config_revision;
     return true;
 }
 
 bool device_config_clear_mqtt(void)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     static const char *const keys[] = {
         kKeyMqttHost, kKeyMqttPort, kKeyMqttUser, kKeyMqttPass};
     if (!remove_keys(keys, sizeof(keys) / sizeof(keys[0])))
@@ -705,11 +737,13 @@ bool device_config_clear_mqtt(void)
     portEXIT_CRITICAL(&s_lock);
 
     DualSerial.println("Cleared: MQTT config (reboot to apply)");
+    ++config_revision;
     return true;
 }
 
 bool device_config_reset(void)
 {
+    std::lock_guard<std::recursive_mutex> lock(device_config_mutex());
     Preferences preferences;
     if (!preferences.begin(kNamespace, false))
     {
@@ -741,6 +775,7 @@ bool device_config_reset(void)
     portEXIT_CRITICAL(&s_lock);
 
     DualSerial.println("Device config reset to defaults (reboot to apply)");
+    ++config_revision;
     return true;
 }
 

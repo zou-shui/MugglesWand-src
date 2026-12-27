@@ -18,6 +18,10 @@ struct GestureBuffer
 
     SemaphoreHandle_t mutex;     // 保护缓冲区访问
     TaskHandle_t inference_task; // 推理任务句柄，用于通知
+    bool enabled;
+    uint32_t generation;
+    uint32_t pending_generation;
+    uint32_t pending_trigger;
 };
 
 extern GestureBuffer g_gesture_buffer;
@@ -26,8 +30,14 @@ extern GestureBuffer g_gesture_buffer;
 void initGestureBuffer();
 
 // 添加一个采样点，由 en 决定是否触发推理
-void addSample(float arg1, float arg2, bool en);
+void addSample(float arg1, float arg2, bool en, uint32_t trigger = 0);
 
 // 获取准备好的缓冲区（推理任务调用）
 // 返回 true 表示有数据，buffer_out 指向连续的 100 个点数据
-bool acquireBuffer(float **buffer_out);
+// Copy while holding the mutex: the producer cannot change an active inference.
+bool acquireBuffer(float *buffer_out, uint32_t& generation, uint32_t *trigger = 0);
+void setGestureBufferEnabled(bool enabled);
+bool gestureGenerationIsCurrent(uint32_t generation);
+
+// Submit one already-preprocessed v2 window; reject if a previous one is pending.
+bool submitGestureWindow(const float features[kWindowSize][kNumFeatures], uint32_t trigger = 0);

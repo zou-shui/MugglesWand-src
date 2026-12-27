@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 /*
     MAX17048电池监测芯片功能实现
 */
@@ -36,7 +37,13 @@ float HAL::MAX17048_getVoltage()
 float HAL::MAX17048_getSOC()
 {
     GaugeLock lock;
-    return lipo.getSOC();
+    float value = lipo.getSOC();
+    static int previous = -100;
+    if (isfinite(value) && fabsf(value-previous) >= 5) {
+        previous = int(value);
+        rt::log("power","battery",{},value <= 10 ? rt::Warn : rt::Info,previous);
+    }
+    return value;
 }
 
 float HAL::MAX17048_getChangeRate()

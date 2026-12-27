@@ -1,3 +1,4 @@
+#include "Service/RuntimeLog.h"
 /*
     OTA服务，用于通过WiFi进行固件更新
 */
@@ -8,6 +9,10 @@
 #include "HAL/WS2812_Animation/AnimBreathe.hpp"
 #include "Service/AP.h"
 #include "Service/DeviceConfig.h"
+#include "Service/DeviceIdentity.h"
+#include "Model/gesture_inference.h"
+#include "APP/APP_POV.h"
+#include "APP/GestureBinding.h"
 #include <WiFi.h>
 #include <WebServer.h>
 #include <ElegantOTA.h>
@@ -26,6 +31,7 @@ static IPAddress ota_ip;
 /************ OTA回调 ************/
 static void onOTAStart()
 {
+    rt::log("ota","receiving",{},rt::Info);
     DualSerial.println("[OTA] update started!");
     ota_progress_pct = 0;
     ota_total_size = 0;
@@ -65,11 +71,13 @@ static void onOTAEnd(bool success)
 {
     if (success)
     {
+        rt::log("ota","completed",{},rt::Ok);
         DualSerial.println("[OTA] update finished successfully!");
         ota_progress_pct = 100; // 确保进度条显示完成状态
     }
     else
     {
+        rt::log("ota","failed",{},rt::Error);
         DualSerial.println("[OTA] update failed!");
     }
 }
@@ -103,8 +111,8 @@ void OTA_begin()
         DualSerial.println("[OTA] Already running");
         DualSerial.print("[OTA] SSID: ");
         DualSerial.println(ap_ssid);
-        DualSerial.print("[OTA] Password: ");
-        DualSerial.println(ap_password);
+
+
         DualSerial.println("[OTA] Open browser: http://192.168.4.1/update");
         return;
     }
@@ -114,6 +122,7 @@ void OTA_begin()
     // 避免与下面 WebServer(80) 的端口冲突
     network_suspend();
 
+    rt::log("ota","maintenance",{},rt::Info);
     DualSerial.println("[OTA] Starting AP mode...");
 
     // 设置AP模式
@@ -125,14 +134,25 @@ void OTA_begin()
     DualSerial.println("[OTA] AP Started");
     DualSerial.print("[OTA] SSID: ");
     DualSerial.println(ap_ssid);
-    DualSerial.print("[OTA] Password: ");
-    DualSerial.println(ap_password);
+
+
     DualSerial.print("[OTA] IP: ");
     DualSerial.println(ota_ip);
 
     // 根目录测试
     server.on("/", []()
               { server.send(200, "text/plain", "ESP32 OTA Ready\nVisit /update"); });
+
+    // Read-only identity of this physical target and the currently running
+    // firmware. Reading it never starts an update or changes an IMU mode.
+    server.on("/api/ota/identity", HTTP_GET, []() {
+        char json[384];
+        const size_t length = device_ota_identity_json(json, sizeof(json), ESP.getEfuseMac(),
+            gesture_model_bundle_sha256(), APP_POV_library_hash(), APP_binding_revision());
+        server.sendHeader("Cache-Control", "no-store");
+        server.send(length ? 200 : 503, "application/json; charset=utf-8",
+                    length ? json : "{\"error\":\"identity_unavailable\"}");
+    });
 
     // 启动ElegantOTA
     ElegantOTA.begin(&server);

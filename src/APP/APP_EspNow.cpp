@@ -101,7 +101,7 @@ bool APP_espnow_execute(const char *parameter)
     uint8_t signal = (uint8_t)strtoul(parameter, nullptr, 0);
 
     // 不同信号的反馈灯效由本 APP 自己决定
-    switch (signal)
+    if (APP_binding_feedback_enabled()) switch (signal)
     {
     case MSG_SIGNAL_1: // 0x02：白色光流
         HAL::ws2812_start_fx(new AnimFlow(CRGB::White));
@@ -114,7 +114,5 @@ bool APP_espnow_execute(const char *parameter)
         break;
     }
 
-    APP_espnow_tx_signal(signal);
-
-    return true;
+    return espnow_send_data(&signal,sizeof(signal));
 }
