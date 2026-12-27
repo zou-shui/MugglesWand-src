@@ -4,6 +4,7 @@
 */
 #include "Service/RuntimeLog.h"
 #include "AP_Web.h"
+#include "ModelInstallWeb.h"
 #include "Management.h"
 #include "DeviceIdentity.h"
 #include "Config.h"
@@ -1631,6 +1632,7 @@ void ap_web_start(void)
     network_register_routes(webServer);
     register_v4_binding_routes();
     management_routes(webServer);
+    model_install_routes(webServer);
     rt::routes(webServer);
     webSocket.onEvent(onWsEvent);
     webServer.addHandler(&webSocket);

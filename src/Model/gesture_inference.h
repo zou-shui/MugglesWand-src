@@ -25,3 +25,4 @@ const char* gesture_model_kind();
 uint32_t gesture_capture_max_motion_ms();
 uint32_t gesture_inference_max_motion_ms();
 float gesture_inference_trigger_threshold();
+bool gesture_inference_validate_model(const uint8_t *bytes, size_t size, bool &resources);
